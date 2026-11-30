@@ -10,6 +10,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 - A live room no longer shows as offline because of a hook report older than 30 seconds. A stale offline sample now loses to an online room whose screen demonstrably accepts delivery; a fresh report, a blocked screen, and a dead process still report offline. An error report is unchanged.
 - The generated OpenCode pulse plugin no longer sends `offline` when it is disposed or when a turn is interrupted with reason `shutdown`. Existing workspaces must run `crowded toolbox resync` and restart OpenCode to pick up the new plugin.
+- Releasing a native room's between-sessions hold is now one durable outbox write instead of two unconfirmed commands. A failed write restores the pending mark and shows a failure notice, so held mail is no longer silently stranded or marked failed while the app reports success. Success means the release was queued; confirmation follows on the next pass.
 
 ## [0.52.0] - 2026-11-30
 

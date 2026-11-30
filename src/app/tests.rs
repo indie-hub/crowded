@@ -927,7 +927,12 @@ fn two_hold_failures_survive_a_same_session_report_in_one_iteration() {
         2,
         "the report must not replace the failures: {notice}"
     );
-    assert!(notice.contains("is already on ses_b"), "{notice}");
+    // A failed release restores the pending mark (D4), so the same-session
+    // report clears the hold again instead of reporting a no-op.
+    assert!(
+        notice.contains("is back on ses_b; pending cleared"),
+        "{notice}"
+    );
 }
 
 /// A rebind report processed after the failures keeps them too.

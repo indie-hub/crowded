@@ -201,7 +201,7 @@ mod tests {
             .unwrap();
         assert_eq!(hold_of(&mut outbox, &id), Some(PENDING_HOLD.to_owned()));
         let next = pending_binding("a", 2);
-        outbox.retarget("a", &next).unwrap();
+        outbox.release_pending("a", &next).unwrap();
         let bindings = HashMap::from([("a".to_owned(), next.clone())]);
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
@@ -238,7 +238,7 @@ mod tests {
         // Saved before the report, so it belongs to the ended session.
         assert_eq!(hold_of(&mut outbox, &id), Some(STALE_HOLD.to_owned()));
         let next = pending_binding("a", 2);
-        outbox.retarget("a", &next).unwrap();
+        outbox.release_pending("a", &next).unwrap();
         let bindings = HashMap::from([("a".to_owned(), next)]);
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(hold_of(&mut outbox, &id), Some(STALE_HOLD.to_owned()));
         // The same session reports back. Its retarget only adopts mail held
         // for the pending signal, so this mail stays where it is.
-        outbox.retarget("a", &binding("a", 1)).unwrap();
+        outbox.release_pending("a", &binding("a", 1)).unwrap();
         outbox.set_pending(&[]).unwrap();
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
@@ -306,7 +306,7 @@ mod tests {
         );
         // The disk comes back; the same session reports and the mark clears.
         outbox.path = path;
-        outbox.retarget("a", &binding("a", 1)).unwrap();
+        outbox.release_pending("a", &binding("a", 1)).unwrap();
         outbox.set_pending(&[]).unwrap();
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
@@ -350,7 +350,11 @@ mod tests {
                 fake(&Arc::new(AtomicUsize::new(0)), accepted),
             )
             .unwrap();
-        assert!(outbox.retarget("a", &pending_binding("b", 2)).is_err());
+        assert!(
+            outbox
+                .release_pending("a", &pending_binding("b", 2))
+                .is_err()
+        );
         let message = outbox.state.messages.iter().find(|m| m.id == id).unwrap();
         assert_eq!(message.binding, binding("a", 1));
         assert_eq!(hold_of(&mut outbox, &id), Some(PENDING_HOLD.to_owned()));
@@ -386,12 +390,138 @@ mod tests {
             )
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        outbox.retarget("a", &binding("a", 1)).unwrap();
+        outbox.release_pending("a", &binding("a", 1)).unwrap();
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
             .unwrap();
         wait(&mut outbox, &bindings);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    static RELEASE_SAVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_release_saves(_: &Path) -> io::Result<()> {
+        RELEASE_SAVE_COUNT.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The release is ONE durable write: adopted rows and the dropped pending
+    /// mark land together, and a reopen sees them.
+    #[test]
+    fn release_pending_adopts_and_drops_the_mark_in_one_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let bindings = HashMap::from([("a".to_owned(), binding("a", 1))]);
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &["a".to_owned()],
+                fake(&Arc::new(AtomicUsize::new(0)), accepted),
+            )
+            .unwrap();
+        let id = outbox
+            .enqueue("source".into(), binding("a", 1), "held mail".into())
+            .unwrap()
+            .id;
+        assert_eq!(hold_of(&mut outbox, &id), Some(PENDING_HOLD.to_owned()));
+        assert!(outbox.pending.contains("a"));
+        RELEASE_SAVE_COUNT.store(0, Ordering::SeqCst);
+        outbox.sync_parent = count_release_saves;
+        let next = binding("a", 2);
+        assert_eq!(outbox.release_pending("a", &next).unwrap(), None);
+        assert_eq!(RELEASE_SAVE_COUNT.load(Ordering::SeqCst), 1, "one write");
+        assert!(!outbox.pending.contains("a"), "the pending mark is dropped");
+        let row = outbox.state.messages.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(row.status, Status::Queued { hold: None });
+        assert_eq!(row.binding, next);
+        let saved = Outbox::startup_messages(&path);
+        let row = saved.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(row.status, Status::Queued { hold: None });
+        assert_eq!(row.binding, next);
+    }
+
+    /// A save error before the rename leaves both memory and the pending mark
+    /// untouched: rows stay PENDING_HOLD and the caller can restore the room.
+    #[test]
+    fn release_pending_save_failure_keeps_rows_and_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let bindings = HashMap::from([("a".to_owned(), binding("a", 1))]);
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &["a".to_owned()],
+                fake(&Arc::new(AtomicUsize::new(0)), accepted),
+            )
+            .unwrap();
+        let id = outbox
+            .enqueue("source".into(), binding("a", 1), "held mail".into())
+            .unwrap()
+            .id;
+        assert_eq!(hold_of(&mut outbox, &id), Some(PENDING_HOLD.to_owned()));
+        fail_release_pending_at(&path);
+        assert!(outbox.release_pending("a", &binding("a", 2)).is_err());
+        assert_eq!(hold_of(&mut outbox, &id), Some(PENDING_HOLD.to_owned()));
+        assert!(outbox.pending.contains("a"), "the room stays pending");
+        let saved = Outbox::startup_messages(&path);
+        let row = saved.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            row.status,
+            Status::Queued {
+                hold: Some(PENDING_HOLD.to_owned())
+            }
+        );
+    }
+
+    /// A directory-sync failure after the rename is a SUCCESS with a warning:
+    /// the rows are adopted, the mark is dropped, and a later schedule does
+    /// not stale-hold the mail.
+    #[test]
+    fn durability_uncertain_release_is_success_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let bindings = HashMap::from([("a".to_owned(), binding("a", 1))]);
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &["a".to_owned()],
+                fake(&Arc::new(AtomicUsize::new(0)), accepted),
+            )
+            .unwrap();
+        let id = outbox
+            .enqueue("source".into(), binding("a", 1), "held mail".into())
+            .unwrap()
+            .id;
+        outbox.sync_parent = |_| Err(io::Error::other("injected directory sync failure"));
+        let warning = outbox.release_pending("a", &binding("a", 2)).unwrap();
+        assert!(warning.is_some(), "a durability warning is reported");
+        assert_eq!(hold_of(&mut outbox, &id), None, "the mail is adopted");
+        assert!(
+            !outbox.pending.contains("a"),
+            "the mark is dropped, not restored"
+        );
+        outbox.sync_parent = sync_parent;
+        let next = binding("a", 2);
+        let bindings = HashMap::from([("a".to_owned(), next)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the adopted mail is not stale-held"
+        );
     }
 
     /// An adapter whose room can receive only after its mod registered.
@@ -1925,7 +2055,7 @@ mod tests {
         assert_eq!(hold_of(&mut outbox, &new), Some(PENDING_HOLD.to_owned()));
         // A new generation adopts only the pending-held mail.
         let next = pending_binding("a", 2);
-        outbox.retarget("a", &next).unwrap();
+        outbox.release_pending("a", &next).unwrap();
         for (id, expected, want) in [
             (
                 &old,
@@ -2973,9 +3103,10 @@ pub(crate) enum Command {
     /// order, so a report's mark always precedes mail the router saves after
     /// it; periodic schedules repeat the same set.
     SetPending { rooms: Vec<String> },
-    /// Adopts a pending room's held mail onto a binding. Only messages held
-    /// with [`PENDING_HOLD`] move; mail held for any other reason stays put.
-    Retarget { room: String, binding: Binding },
+    /// Adopts a pending room's held mail onto a binding AND drops the room
+    /// from the between-sessions set in one write. Only messages held with
+    /// [`PENDING_HOLD`] move; mail held for any other reason stays put.
+    ReleasePending { room: String, binding: Binding },
     Acknowledge {
         id: String,
         binding: Binding,
@@ -3010,11 +3141,19 @@ pub(crate) struct QueuedMail {
 pub(crate) enum Event {
     Queued(QueuedMail),
     Updated(Vec<Message>),
+    /// A release whose rename landed but whose directory sync failed. The
+    /// write is kept as a success (D2): the router refreshes its snapshot
+    /// exactly as for `Updated` and shows a warning, but never restores the
+    /// room, which would stale-hold the mail it just adopted.
+    UpdatedWithWarning {
+        messages: Vec<Message>,
+        warning: String,
+    },
     Error(String),
-    /// An error from a hold command, carrying the rooms it was about. The
-    /// pending and retarget commands have no entry in the router's waiting
-    /// queue, so they answer for themselves instead of taking the reply of
-    /// whichever command happens to be waiting next.
+    /// An error from a hold command, carrying the rooms it was about. Hold
+    /// commands answer for themselves instead of taking the reply of
+    /// whichever command happens to be waiting next; a release also keeps a
+    /// waiter so a failed release can restore its pending mark.
     HoldFailed {
         rooms: Vec<String>,
         error: String,
@@ -3061,6 +3200,33 @@ fn take_pending_hold_failure(path: &Path) -> bool {
 #[cfg(test)]
 pub(crate) fn fail_pending_hold_at(path: &Path) {
     let mut guard = PENDING_HOLD_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(path.to_path_buf());
+}
+
+/// Test-only: the one outbox path whose next release write must fail, so a
+/// failed single write can be driven without breaking the disk.
+#[cfg(test)]
+static RELEASE_PENDING_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Test-only: reports and disarms a release failure armed for `path`.
+#[cfg(test)]
+fn take_release_pending_failure(path: &Path) -> bool {
+    let mut guard = RELEASE_PENDING_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_deref() == Some(path) {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
+/// Test-only: makes the next release write for this outbox fail.
+#[cfg(test)]
+pub(crate) fn fail_release_pending_at(path: &Path) {
+    let mut guard = RELEASE_PENDING_FAILURE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(path.to_path_buf());
@@ -3181,7 +3347,7 @@ impl BackgroundOutbox {
                 // of whichever command is waiting next.
                 let hold_rooms = match &command {
                     Command::SetPending { rooms } => Some(rooms.clone()),
-                    Command::Retarget { room, .. } => Some(vec![room.clone()]),
+                    Command::ReleasePending { room, .. } => Some(vec![room.clone()]),
                     _ => None,
                 };
                 let result = match command {
@@ -3201,9 +3367,15 @@ impl BackgroundOutbox {
                     Command::SetPending { rooms } => outbox
                         .set_pending(&rooms)
                         .map(|()| Event::Updated(outbox.state.messages.clone())),
-                    Command::Retarget { room, binding } => outbox
-                        .retarget(&room, &binding)
-                        .map(|()| Event::Updated(outbox.state.messages.clone())),
+                    Command::ReleasePending { room, binding } => outbox
+                        .release_pending(&room, &binding)
+                        .map(|warning| match warning {
+                            None => Event::Updated(outbox.state.messages.clone()),
+                            Some(warning) => Event::UpdatedWithWarning {
+                                messages: outbox.state.messages.clone(),
+                                warning,
+                            },
+                        }),
                     Command::Acknowledge { id, binding, hash } => outbox
                         .acknowledge(&id, &binding, &hash)
                         .map(|()| Event::Updated(outbox.state.messages.clone())),
@@ -3526,11 +3698,22 @@ impl Outbox {
         }
     }
 
-    /// Adopts a room's pending-held mail onto a binding: only messages held
-    /// with [`PENDING_HOLD`] move, and only onto a binding for the same room,
-    /// so the open-time destination invariant always holds. Mail held for any
+    /// Adopts a room's pending-held mail onto a binding and drops the room
+    /// from the between-sessions set in ONE write. Only messages held with
+    /// [`PENDING_HOLD`] move, and only onto a binding for the same room, so
+    /// the open-time destination invariant always holds. Mail held for any
     /// other reason stays put and is never retargeted.
-    pub fn retarget(&mut self, room: &str, binding: &Binding) -> io::Result<()> {
+    ///
+    /// `save` is called directly so a directory-sync failure (rename landed,
+    /// parent fsync failed) stays a SUCCESS: the state is kept, `pending` is
+    /// dropped and the caller gets a warning. A save error before the rename
+    /// leaves both memory and `pending` untouched, so the rows stay
+    /// `PENDING_HOLD` and the caller can restore its pending mark.
+    pub fn release_pending(&mut self, room: &str, binding: &Binding) -> io::Result<Option<String>> {
+        #[cfg(test)]
+        if take_release_pending_failure(&self.path) {
+            return Err(io::Error::other("the release could not be written"));
+        }
         if binding.room != room {
             return Err(io::Error::other(
                 "a pending room's mail is only ever adopted onto its own room",
@@ -3550,10 +3733,17 @@ impl Outbox {
                 moved = true;
             }
         }
-        if moved {
-            self.update(next, room)?;
-        }
-        Ok(())
+        // Only the adopted rows need a durable write; the pending set is
+        // memory-only. With nothing to adopt there is no write to fail, so
+        // the release succeeds and its in-memory snapshot reaches the router.
+        let uncertain = if moved { Some(self.save(&next)?) } else { None };
+        self.state = next;
+        self.pending.remove(room);
+        Ok(uncertain.flatten().map(|source| {
+            format!(
+                "native delivery: {room} was released, but the state file's durability is uncertain ({source})"
+            )
+        }))
     }
 
     /// Moves mail held for a room whose mod was missing onto the room's

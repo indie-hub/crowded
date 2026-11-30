@@ -236,9 +236,17 @@ pub(crate) struct ClaudeEntry {
 const UNBOUND_CLAUDE: &str = "no Claude mod connected";
 
 enum Waiting {
-    Enqueue { envelope: u64, reply: Option<Reply> },
+    Enqueue {
+        envelope: u64,
+        reply: Option<Reply>,
+    },
     Schedule,
     Resolve,
+    /// A release command in flight. Its id is the key that lets a failed
+    /// release restore the room; a SetPending failure has no such waiter.
+    Release {
+        room: String,
+    },
 }
 
 struct PendingReply {
@@ -339,6 +347,9 @@ impl Drop for NativeRouter {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NoticeSeverity {
     Info,
+    /// A write landed but its durability could not be confirmed: a visible
+    /// warning that is not a delivery failure.
+    Warning,
     Failure,
 }
 
@@ -687,22 +698,12 @@ impl NativeRouter {
     }
 
     /// Clears a room's between-sessions mark and releases its pending-held
-    /// mail onto its current binding. Sending first means a full outbox fails
-    /// before anything changes.
+    /// mail onto its current binding in one command.
     pub(crate) fn clear_pending(&mut self, index: usize) -> io::Result<()> {
         let Some((_, binding)) = self.rooms.get(&index).cloned() else {
             return Err(io::Error::other("that room has no native binding"));
         };
-        self.send_retarget(&binding.room, &binding)?;
-        let rooms: Vec<String> = self
-            .pending_rooms
-            .iter()
-            .filter(|room| *room != &binding.room)
-            .cloned()
-            .collect();
-        self.send_pending(&rooms)?;
-        self.pending_rooms.remove(&binding.room);
-        Ok(())
+        self.release_pending(&binding.room, &binding)
     }
 
     /// Tells the outbox which rooms are between sessions.
@@ -721,19 +722,36 @@ impl NativeRouter {
         Ok(())
     }
 
-    /// Sends a room's pending-held mail onto a binding. Only [`PENDING_HOLD`]
-    /// mail moves; anything held for another reason stays put.
-    fn send_retarget(&mut self, room: &str, binding: &Binding) -> io::Result<()> {
+    /// Releases a room's pending hold with ONE command. A full channel fails
+    /// before anything changes; on a failed write the id-keyed reply restores
+    /// the room (D4).
+    fn release_pending(&mut self, room: &str, binding: &Binding) -> io::Result<()> {
         let id = self.next_command_id();
         self.outbox()
             .try_send(
                 id,
-                Command::Retarget {
+                Command::ReleasePending {
                     room: room.to_owned(),
                     binding: binding.clone(),
                 },
             )
             .map_err(|_| io::Error::other("the native outbox is busy; try again"))?;
+        self.waiting.push((
+            id,
+            Waiting::Release {
+                room: room.to_owned(),
+            },
+        ));
+        // Eager, like the old two-command path. A Schedule sent before this
+        // command's reply must not carry the room: set_pending would re-hold
+        // the mail this release just adopted as STALE_HOLD (the barrier fact).
+        //
+        // Known residual: if the release FAILS and new mail for the room is
+        // queued inside the one round trip before the failure arrives, that
+        // mail is unheld; after the restore the next Schedule stale-holds it
+        // and it ends FAILED with a notice. Needs a failed disk write plus
+        // mail in that window; today the same case leaves the lane stuck.
+        self.pending_rooms.remove(room);
         Ok(())
     }
 
@@ -787,14 +805,7 @@ impl NativeRouter {
                 )
             })?;
         }
-        self.send_retarget(&destination, &entry.binding)?;
-        let rooms: Vec<String> = self
-            .pending_rooms
-            .iter()
-            .filter(|room| *room != &destination)
-            .cloned()
-            .collect();
-        self.send_pending(&rooms)?;
+        self.release_pending(&destination, &entry.binding)?;
         self.rooms
             .insert(index, (entry.title.clone(), entry.binding.clone()));
         self.bindings
@@ -815,7 +826,6 @@ impl NativeRouter {
             }
         }
         self.unbound.remove(&index);
-        self.pending_rooms.remove(&destination);
         self.adapter.get().rebind(self.entries())?;
         Ok(())
     }
@@ -902,16 +912,7 @@ impl NativeRouter {
             Some((_, binding)) => (binding.room.clone(), binding.clone()),
             None => return Err(io::Error::other("that room has no native binding")),
         };
-        self.send_retarget(&destination, &binding)?;
-        let rooms: Vec<String> = self
-            .pending_rooms
-            .iter()
-            .filter(|room| *room != &destination)
-            .cloned()
-            .collect();
-        self.send_pending(&rooms)?;
-        self.pending_rooms.remove(&destination);
-        Ok(())
+        self.release_pending(&destination, &binding)
     }
 
     /// The currently bound rooms, as the switching adapter needs them.
@@ -1360,6 +1361,13 @@ impl NativeRouter {
     fn drain(&mut self, now: Instant, mailroom: &mut Mailroom) -> Vec<(String, NoticeSeverity)> {
         let mut notices = Vec::new();
         while let Ok(TaggedEvent { id, event }) = self.outbox().events.try_recv() {
+            // A release whose directory sync failed is still a success (D2):
+            // show the warning and treat the reply exactly as an Updated, so
+            // the snapshot refreshes and the release waiter is dropped; the
+            // room is never restored.
+            if let Event::UpdatedWithWarning { warning, .. } = &event {
+                notices.push((warning.clone(), NoticeSeverity::Warning));
+            }
             match event {
                 Event::Queued(queued) => {
                     if let Some(Waiting::Enqueue { envelope, reply }) = self.take_waiting(id) {
@@ -1382,7 +1390,7 @@ impl NativeRouter {
                         }
                     }
                 }
-                Event::Updated(messages) => {
+                Event::Updated(messages) | Event::UpdatedWithWarning { messages, .. } => {
                     // Only the command that asked for this answer acts on it:
                     // an update from a hold command, which keeps no waiter,
                     // leaves a waiting schedule exactly where it was. A
@@ -1413,7 +1421,7 @@ impl NativeRouter {
                                 }
                             }
                         }
-                        Some(Waiting::Enqueue { .. }) | None => {}
+                        Some(Waiting::Enqueue { .. }) | Some(Waiting::Release { .. }) | None => {}
                     }
                     let prior = std::mem::take(&mut self.messages);
                     let prior = if self.startup_prior.is_empty() {
@@ -1429,7 +1437,12 @@ impl NativeRouter {
                 // about: it never consumes a waiter belonging to another
                 // command, and it is never swallowed.
                 Event::HoldFailed { rooms, error } => {
-                    let _ = self.take_waiting(id);
+                    // Only a failed release restores its room, matched by the
+                    // command's id. A SetPending failure has no waiter and
+                    // keeps its own save_failed retry (D4).
+                    if let Some(Waiting::Release { room }) = self.take_waiting(id) {
+                        self.pending_rooms.insert(room);
+                    }
                     notices.push((
                         format!(
                             "native delivery: {} could not be held: {error}",
@@ -1455,6 +1468,13 @@ impl NativeRouter {
                         // marker but keep the retained late event, so the next
                         // tick retries it instead of dropping the evidence.
                         self.resolving.remove(&id);
+                        notices
+                            .push((format!("native delivery: {error}"), NoticeSeverity::Failure));
+                    }
+                    Some(Waiting::Release { room }) => {
+                        // A release should always fail through HoldFailed, but
+                        // an outbox-level error must not strand the room.
+                        self.pending_rooms.insert(room);
                         notices
                             .push((format!("native delivery: {error}"), NoticeSeverity::Failure));
                     }
@@ -4511,5 +4531,219 @@ mod tests {
             AdapterResult::Failed(reason)
                 if reason == "native routing is unavailable; the message was not sent"
         ));
+    }
+
+    fn release_waiters(router: &NativeRouter) -> usize {
+        router
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| matches!(waiting, Waiting::Release { .. }))
+            .count()
+    }
+
+    /// Ticks until the release command's reply has been drained.
+    fn settle_release(router: &mut NativeRouter, mailroom: &mut Mailroom) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            router.tick(Instant::now(), mailroom, false, false);
+            if release_waiters(router) == 0 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the release was never confirmed");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A full command channel refuses the release before anything changes:
+    /// the room stays pending and no release command is queued.
+    #[test]
+    fn a_full_channel_keeps_the_room_pending_on_release() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let mut router =
+            NativeRouter::start(state_path(root.path()), vec![entry(&a, 0, "Room A")]).unwrap();
+        router.mark_pending(0).unwrap();
+        assert!(router.is_pending(0));
+        // Fill the events channel (the worker then blocks on its reply), then
+        // the commands channel: try_send must fail for the release.
+        // Send slowly enough for the worker to drain each command and fill
+        // its own (64-slot) reply channel; it then blocks on that reply and
+        // the command channel fills for good.
+        for id in 10_000..10_500u64 {
+            if router
+                .outbox()
+                .try_send(id, Command::SetPending { rooms: Vec::new() })
+                .is_err()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        // The worker is blocked: the channel stays full, so try_send cannot
+        // succeed until something drains it.
+        for _ in 0..3 {
+            assert!(
+                router
+                    .outbox()
+                    .try_send(99_999, Command::SetPending { rooms: Vec::new() })
+                    .is_err(),
+                "the command channel must be full"
+            );
+        }
+        assert!(router.clear_pending(0).is_err());
+        assert!(router.is_pending(0), "the room stays pending");
+        assert_eq!(release_waiters(&router), 0, "nothing was sent");
+    }
+
+    /// A failed single write replies HoldFailed; the id-keyed waiter puts the
+    /// room back so later mail stays held.
+    #[test]
+    fn a_failed_release_restores_the_pending_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        router.mark_pending(0).unwrap();
+        assert!(router.is_pending(0));
+        crate::native_outbox::fail_release_pending_at(&path);
+        router.clear_pending(0).unwrap();
+        assert!(!router.is_pending(0), "the release is eager");
+        let mut notices = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            notices.extend(
+                router
+                    .tick(Instant::now(), &mut mailroom, false, false)
+                    .into_iter()
+                    .map(|(text, _)| text),
+            );
+            if notices.iter().any(|n| n.contains("could not be held")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no failure notice: {notices:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(router.is_pending(0), "the failed release restores the room");
+    }
+
+    /// A SetPending failure has no release waiter, so it must not re-add a
+    /// room that a successful release already removed.
+    #[test]
+    fn a_set_pending_failure_does_not_restore_a_released_room() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        let binding = router.binding_for(0).unwrap();
+        let room = binding.room.clone();
+        router.mark_pending(0).unwrap();
+        router.clear_pending(0).unwrap();
+        assert!(!router.is_pending(0));
+        settle_release(&mut router, &mut mailroom);
+        // A queued, unheld row, so set_pending classifies it and calls
+        // persist, where the injected failure lands.
+        router
+            .outbox()
+            .try_send(
+                9_900,
+                Command::Enqueue {
+                    source: "Room X".into(),
+                    binding: binding.clone(),
+                    text: "later".into(),
+                },
+            )
+            .unwrap();
+        crate::native_outbox::fail_pending_hold_at(&path);
+        router.send_pending(&[room]).unwrap();
+        let mut notices = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            notices.extend(
+                router
+                    .tick(Instant::now(), &mut mailroom, false, false)
+                    .into_iter()
+                    .map(|(text, _)| text),
+            );
+            if notices.iter().any(|n| n.contains("could not be held")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no failure notice: {notices:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !router.is_pending(0),
+            "a SetPending failure never restores a released room"
+        );
+    }
+
+    /// A Schedule sent before the release reply must not stale-hold the mail
+    /// the release adopted: the eager removal keeps it out of the pending set.
+    #[test]
+    fn a_schedule_before_the_release_reply_does_not_stale_the_adopted_mail() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        router.mark_pending(0).unwrap();
+        router
+            .send(&mut mailroom, "Room X", 0, "held", None)
+            .unwrap();
+        // The release and a Schedule built from the CURRENT pending set are
+        // both queued before any reply is drained.
+        router.clear_pending(0).unwrap();
+        router.send_schedule(false, false).unwrap();
+        settle_release(&mut router, &mut mailroom);
+        pump(&mut router, &mut mailroom, false, false, |view| {
+            view.summary().contains("ACCEPTED by OpenCode")
+        });
+        let saved = crate::native_outbox::Outbox::startup_messages(&path);
+        let row = saved.iter().find(|m| m.text.contains("held")).unwrap();
+        assert!(
+            !matches!(&row.status, Status::Queued { hold: Some(reason) } if reason == STALE_HOLD)
+                && !matches!(&row.status, Status::Failed { reason } if reason == STALE_HOLD),
+            "the adopted mail was stale-held: {:?}",
+            row.status
+        );
+    }
+
+    /// All three release sites queue exactly one command and remove the
+    /// pending mark eagerly.
+    #[test]
+    fn all_three_release_sites_use_the_single_command() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let mut router =
+            NativeRouter::start(state_path(root.path()), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+
+        router.mark_pending(0).unwrap();
+        router.clear_pending(0).unwrap();
+        assert!(!router.is_pending(0), "clear_pending removes eagerly");
+        assert_eq!(release_waiters(&router), 1);
+        settle_release(&mut router, &mut mailroom);
+
+        router.mark_pending(0).unwrap();
+        router
+            .rebind_room(rebound_opencode(&a, 0, "Room A", "ses_a", 2))
+            .unwrap();
+        assert!(!router.is_pending(0), "rebind_room removes eagerly");
+        assert_eq!(release_waiters(&router), 1);
+        settle_release(&mut router, &mut mailroom);
+
+        router.mark_pending(0).unwrap();
+        router.release_revived_hold(0).unwrap();
+        assert!(
+            !router.is_pending(0),
+            "release_revived_hold removes eagerly"
+        );
+        assert_eq!(release_waiters(&router), 1);
     }
 }
