@@ -7,6 +7,22 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-11-30
+
+### Added
+- `.env.example` names the System One key (`TYPESAFE_API_KEY`) with no value; `.env` is now ignored by git.
+
+### Changed
+- A doorbell request that Crowded has already queued but not answered within 2 seconds now returns `{"ok":true,"status":"pending"}` instead of "rejected: Doorbell response timed out". `send` and `control` print "queued, not yet confirmed by Crowded; do not resend"; `session-report --ack` exits 7. A roster that times out is still rejected.
+- Every CLI doorbell call gives up after 10 seconds instead of hanging on a stuck listener (`session-report` keeps its 4 seconds). `send` and `control` then say the request may have been queued and must not be resent.
+- The doorbell listener survives temporary accept errors with a growing back-off and stops after 20 failures in a row; Crowded then shows one notice to restart. On Windows a failed pipe connection no longer loops without pause.
+
+### Fixed
+- `roster` no longer stalls Crowded: it reads each room's cost from the background cache instead of reading transcripts and Codex session files on the main loop (spikes of 1.6 s, the likely cause of "Doorbell response timed out").
+- On Windows a client that connects and never finishes its request can no longer block every doorbell command: the request read has the same 5 second deadline as on Unix, and a request ends at its first newline.
+- Native Codex rooms bind on Windows: the session's directory is compared as a path (case, `\\?\` prefix, `/` or `\`, trailing separator), `CODEX_HOME` is honoured, and a report for another directory names both paths.
+- A message to a native OpenCode or Codex room that provably never went out (too large, server unreachable, room not bound, binding changed or rejected, Codex process not running or not started, routing unavailable) now ends as failed with its reason. Before, it became a hold that blocked all later mail to that room, even across restarts. Mail stuck this way by an earlier version is released on the next start.
+
 ## [0.51.0] - 2026-11-27
 
 ### Changed
