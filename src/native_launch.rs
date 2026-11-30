@@ -923,10 +923,10 @@ pub(crate) mod tests {
         // room's binding without sending anything.
         let (own, crossed) = message(&room_a, &room_b);
         assert_ne!(own, crate::opencode_native::Delivery::NotSent);
-        assert_eq!(crossed, crate::opencode_native::Delivery::NotSent);
+        assert_eq!(crossed, crate::opencode_native::Delivery::BindingRejected);
         let (own, crossed) = message(&room_b, &room_a);
         assert_ne!(own, crate::opencode_native::Delivery::NotSent);
-        assert_eq!(crossed, crate::opencode_native::Delivery::NotSent);
+        assert_eq!(crossed, crate::opencode_native::Delivery::BindingRejected);
 
         drop(room_a);
         drop(room_b);
@@ -971,7 +971,7 @@ pub(crate) mod tests {
             .queue_async(&launch, format!("msg_{}", "c".repeat(64)), "hello".into())
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        assert_eq!(refused, crate::opencode_native::Delivery::NotSent);
+        assert_eq!(refused, crate::opencode_native::Delivery::BindingRejected);
         let accepted = room
             .server()
             .queue_async(&fresh, format!("msg_{}", "d".repeat(64)), "hello".into())

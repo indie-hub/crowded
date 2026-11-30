@@ -32,6 +32,8 @@ pub(crate) enum Delivery {
     Conflict,
     Rejected(String),
     NotSent,
+    InvalidId,
+    BindingRejected,
     TooLarge,
     Uncertain,
 }
@@ -206,7 +208,7 @@ impl Client {
 
     fn queue(&self, session: &str, message_id: &str, text: &str) -> Delivery {
         if !valid_id(session) || !valid_id(message_id) {
-            return Delivery::NotSent;
+            return Delivery::InvalidId;
         }
         let path = format!("/api/session/{session}/prompt");
         let body =
@@ -258,7 +260,7 @@ impl Client {
 
     fn reconcile(&self, session: &str, message_id: &str, text: &str) -> Delivery {
         if !valid_id(session) || !valid_id(message_id) {
-            return Delivery::NotSent;
+            return Delivery::InvalidId;
         }
         let response = match self.request("GET", &format!("/api/session/{session}/inbox"), None) {
             Ok(response) => response,
@@ -852,7 +854,7 @@ impl Server {
                 .queue_async(binding.session.clone(), message_id, text);
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        let _ = tx.send(Delivery::NotSent);
+        let _ = tx.send(Delivery::BindingRejected);
         rx
     }
 
@@ -874,7 +876,7 @@ impl Server {
                 .reconcile_async(binding.session.clone(), message_id, text);
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        let _ = tx.send(Delivery::NotSent);
+        let _ = tx.send(Delivery::BindingRejected);
         rx
     }
 
@@ -1295,8 +1297,8 @@ mod tests {
         )
         .unwrap();
         for id in ["", "ses/a", "ses\r\nHost:evil", "ses?x", "ses a"] {
-            assert_eq!(client.queue(id, "msg_a", "hello"), Delivery::NotSent);
-            assert_eq!(client.queue("ses_a", id, "hello"), Delivery::NotSent);
+            assert_eq!(client.queue(id, "msg_a", "hello"), Delivery::InvalidId);
+            assert_eq!(client.queue("ses_a", id, "hello"), Delivery::InvalidId);
         }
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -1865,14 +1867,14 @@ mod tests {
                 .queue_async(&fake_binding, "msg_a".into(), "hello".into())
                 .recv()
                 .unwrap(),
-            Delivery::NotSent
+            Delivery::BindingRejected
         );
         assert_eq!(
             server
                 .reconcile_async(&fake_binding, "msg_a".into(), "hello".into())
                 .recv()
                 .unwrap(),
-            Delivery::NotSent
+            Delivery::BindingRejected
         );
         let binding = server.claim("room".into(), 1).unwrap();
         assert!(server.claim("other".into(), 1).is_err());
@@ -1883,7 +1885,7 @@ mod tests {
                 .queue_async(&other, "msg_a".into(), "hello".into())
                 .recv()
                 .unwrap(),
-            Delivery::NotSent
+            Delivery::BindingRejected
         );
         other = binding.clone();
         other.room = "other".into();
@@ -1892,7 +1894,7 @@ mod tests {
                 .reconcile_async(&other, "msg_a".into(), "hello".into())
                 .recv()
                 .unwrap(),
-            Delivery::NotSent
+            Delivery::BindingRejected
         );
         assert_eq!(
             server
@@ -1986,24 +1988,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_oversize_message_fails_and_a_later_one_to_the_same_room_is_sent() {
+    fn a_server_binding_rejection_fails_with_an_accurate_reason() {
         use crate::native_outbox::{Adapter, AdapterResult, Message, Status};
         use crate::opencode_outbox::OpenCodeAdapter;
+        let server = Server {
+            child: Mutex::new(None),
+            #[cfg(windows)]
+            tree: None,
+            client: fake(0, |_, _, _| None),
+            session: Mutex::new("ses_a".into()),
+            reaped_pid: Mutex::new(None),
+            url: "http://127.0.0.1:1234".into(),
+            binding: Mutex::new(None),
+            server_pid: None,
+            last_probe: Mutex::new(Instant::now()),
+        };
+        let binding = Binding {
+            room: "room-a".into(),
+            session: "ses_a".into(),
+            endpoint: "http://127.0.0.1:1234".into(),
+            generation: 1,
+        };
+        // The adapter trusts this binding; the server itself does not accept it.
+        let adapter = OpenCodeAdapter::new(vec![(binding.clone(), Arc::new(server))]).unwrap();
+        let text = "hello";
+        let message = Message {
+            id: "a".repeat(64),
+            source: "s".into(),
+            destination: binding.room.clone(),
+            binding,
+            text: text.into(),
+            hash: format!("{:x}", Sha256::digest(text.as_bytes())),
+            created_ms: 0,
+            sequence: 1,
+            attempts: Vec::new(),
+            receipt: None,
+            status: Status::Sending,
+        };
+        assert!(matches!(
+            adapter.send(message),
+            AdapterResult::Failed(reason)
+                if reason == "OpenCode server binding no longer accepts this message; the message was not sent"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_message_fails_and_the_outbox_sends_later_mail_to_the_same_room() {
+        use crate::native_outbox::{BackgroundOutbox, Command, Event, Status};
+        use crate::opencode_outbox::OpenCodeAdapter;
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
         let child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .unwrap();
         let pid = child.id();
-        let id_b = "b".repeat(64);
-        let native_b = format!("msg_{id_b}");
-        let expected_b = native_b.clone();
+        let expected = Arc::new(Mutex::new(String::new()));
+        let seen_expected = Arc::clone(&expected);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&prompts);
         let client = fake(2, move |i, headers, _| {
             if i == 0 {
                 assert!(headers.starts_with("GET /api/info "));
                 Some(response(200, &json!({"pid": pid})))
             } else {
                 assert!(headers.starts_with("POST /api/session/ses_a/prompt "));
-                Some(response(200, &json!({"data": item(&expected_b, "hello")})))
+                seen.fetch_add(1, Ordering::SeqCst);
+                let native = seen_expected.lock().unwrap().clone();
+                Some(response(200, &json!({"data": item(&native, "hello")})))
             }
         });
         let mut server = Server {
@@ -2019,33 +2075,102 @@ mod tests {
             last_probe: Mutex::new(Instant::now()),
         };
         let binding = server.claim("room-a".into(), 1).unwrap();
-        let adapter = OpenCodeAdapter::new(vec![(binding.clone(), Arc::new(server))]).unwrap();
-        let message = |id: String, text: String| {
-            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-            Message {
-                id,
-                source: "s".into(),
-                destination: binding.room.clone(),
-                binding: binding.clone(),
-                text,
-                hash,
-                created_ms: 0,
-                sequence: 1,
-                attempts: Vec::new(),
-                receipt: None,
-                status: Status::Sending,
-            }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let outbox = BackgroundOutbox::start(
+            path,
+            8,
+            8,
+            1,
+            Arc::new(OpenCodeAdapter::new(vec![(binding.clone(), Arc::new(server))]).unwrap()),
+        );
+        outbox
+            .try_send(
+                1,
+                Command::Enqueue {
+                    source: "s".into(),
+                    binding: binding.clone(),
+                    text: "x".repeat(MAX_REQUEST),
+                },
+            )
+            .ok()
+            .unwrap();
+        let oversized_id = match outbox
+            .events
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .event
+        {
+            Event::Queued(message) => message.id,
+            _ => panic!("expected the oversize mail to be queued"),
         };
-        let oversize = message("a".repeat(64), "x".repeat(MAX_REQUEST));
-        assert!(matches!(
-            adapter.send(oversize),
-            AdapterResult::Failed(reason) if reason.contains("too large")
-        ));
-        let normal = message(id_b, "hello".into());
-        assert!(matches!(
-            adapter.send(normal),
-            AdapterResult::Accepted(Some(received)) if received == native_b
-        ));
+        outbox
+            .try_send(
+                2,
+                Command::Enqueue {
+                    source: "s".into(),
+                    binding: binding.clone(),
+                    text: "hello".into(),
+                },
+            )
+            .ok()
+            .unwrap();
+        let normal_id = match outbox
+            .events
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .event
+        {
+            Event::Queued(message) => message.id,
+            _ => panic!("expected the normal mail to be queued"),
+        };
+        *expected.lock().unwrap() = format!("msg_{normal_id}");
+        let bindings = HashMap::from([(binding.room.clone(), binding)]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            outbox
+                .try_send(
+                    3,
+                    Command::Schedule {
+                        bindings: bindings.clone(),
+                        paused: false,
+                        fused: false,
+                        pending: Vec::new(),
+                    },
+                )
+                .ok()
+                .unwrap();
+            let event = outbox.events.recv_timeout(Duration::from_secs(3)).unwrap();
+            if let Event::Updated(messages) = event.event {
+                let first = messages
+                    .iter()
+                    .find(|message| message.id == oversized_id)
+                    .unwrap()
+                    .status
+                    .clone();
+                let second = messages
+                    .iter()
+                    .find(|message| message.id == normal_id)
+                    .unwrap()
+                    .status
+                    .clone();
+                if matches!(first, Status::Failed { .. }) && second == Status::Accepted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "first={first:?} second={second:?}"
+                );
+            } else {
+                panic!("unexpected outbox event");
+            }
+            thread::yield_now();
+        }
+        assert_eq!(
+            prompts.load(Ordering::SeqCst),
+            1,
+            "the normal mail was sent once"
+        );
     }
 
     #[cfg(unix)]

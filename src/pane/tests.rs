@@ -224,7 +224,7 @@ fn clearing_an_opencode_room_attaches_the_tui_to_a_new_session_on_the_same_serve
         .queue_async(&old, format!("msg_{}", "a".repeat(64)), "old".into())
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
-    assert_eq!(refused, crate::opencode_native::Delivery::NotSent);
+    assert_eq!(refused, crate::opencode_native::Delivery::BindingRejected);
     let accepted = server
         .queue_async(&binding, format!("msg_{}", "b".repeat(64)), "new".into())
         .recv_timeout(Duration::from_secs(5))

@@ -74,6 +74,13 @@ fn map_delivery(delivery: Delivery, id: String) -> AdapterResult {
         Delivery::NotSent => AdapterResult::Failed(
             "OpenCode server could not be reached; the message was not sent".into(),
         ),
+        Delivery::InvalidId => AdapterResult::Failed(
+            "OpenCode session or message ID is invalid; the message was not sent".into(),
+        ),
+        Delivery::BindingRejected => AdapterResult::Failed(
+            "OpenCode server binding no longer accepts this message; the message was not sent"
+                .into(),
+        ),
         Delivery::TooLarge => AdapterResult::Failed(
             "OpenCode message is too large to send (over 128 KiB); it was not sent".into(),
         ),
@@ -143,6 +150,16 @@ mod tests {
             map_delivery(Delivery::NotSent, "id".into()),
             AdapterResult::Failed(reason)
                 if reason == "OpenCode server could not be reached; the message was not sent"
+        ));
+        assert!(matches!(
+            map_delivery(Delivery::InvalidId, "id".into()),
+            AdapterResult::Failed(reason)
+                if reason == "OpenCode session or message ID is invalid; the message was not sent"
+        ));
+        assert!(matches!(
+            map_delivery(Delivery::BindingRejected, "id".into()),
+            AdapterResult::Failed(reason)
+                if reason == "OpenCode server binding no longer accepts this message; the message was not sent"
         ));
         assert!(matches!(
             map_delivery(Delivery::TooLarge, "id".into()),
