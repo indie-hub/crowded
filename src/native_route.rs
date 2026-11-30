@@ -243,7 +243,8 @@ enum Waiting {
     Schedule,
     Resolve,
     /// A release command in flight. Its id is the key that lets a failed
-    /// release restore the room; a SetPending failure has no such waiter.
+    /// release restore the room, but only while it is still the newest
+    /// release for that room; a SetPending failure has no such waiter.
     Release {
         room: String,
     },
@@ -308,6 +309,12 @@ pub(crate) struct NativeRouter {
     /// was sent under. An event is matched by that id, never by position, so
     /// it can only ever reach the command that asked for it.
     waiting: Vec<(u64, Waiting)>,
+    /// Id of the newest release command sent for each room. A release
+    /// failure restores the room only while its id is still the newest: an
+    /// older failure must not re-pend a room a later release has already
+    /// freed. A newer pending report removes the entry, so its late failure
+    /// cannot restore (or duplicate) the mark either.
+    latest_release: HashMap<String, u64>,
     /// Id handed to the next command sent to the outbox worker. Ids start at
     /// 1; 0 is reserved for a failure no command is behind.
     command_ids: u64,
@@ -445,6 +452,7 @@ impl NativeRouter {
             snapshot_seq: 0,
             resolving: HashMap::new(),
             waiting: Vec::new(),
+            latest_release: HashMap::new(),
             command_ids: 0,
             schedule_in_flight: false,
             last_schedule: None,
@@ -693,6 +701,9 @@ impl NativeRouter {
         let mut rooms: Vec<String> = self.pending_rooms.iter().cloned().collect();
         rooms.push(room.clone());
         self.send_pending(&rooms)?;
+        // A newer pending report supersedes releases still in flight: their
+        // late failures must not restore this mark a second time.
+        self.latest_release.remove(&room);
         self.pending_rooms.insert(room);
         Ok(())
     }
@@ -742,6 +753,9 @@ impl NativeRouter {
                 room: room.to_owned(),
             },
         ));
+        // This release is now the newest for the room: an older failure is
+        // superseded and must not re-pend the room if this one succeeds.
+        self.latest_release.insert(room.to_owned(), id);
         // Eager, like the old two-command path. A Schedule sent before this
         // command's reply must not carry the room: set_pending would re-hold
         // the mail this release just adopted as STALE_HOLD (the barrier fact).
@@ -1437,11 +1451,14 @@ impl NativeRouter {
                 // about: it never consumes a waiter belonging to another
                 // command, and it is never swallowed.
                 Event::HoldFailed { rooms, error } => {
-                    // Only a failed release restores its room, matched by the
-                    // command's id. A SetPending failure has no waiter and
-                    // keeps its own save_failed retry (D4).
+                    // Only the newest release for a room restores it: a late
+                    // failure for a superseded id just drops its waiter and
+                    // still reports the notice. A SetPending failure has no
+                    // waiter and keeps its own save_failed retry (D4).
                     if let Some(Waiting::Release { room }) = self.take_waiting(id) {
-                        self.pending_rooms.insert(room);
+                        if self.latest_release.get(&room) == Some(&id) {
+                            self.pending_rooms.insert(room);
+                        }
                     }
                     notices.push((
                         format!(
@@ -1473,8 +1490,11 @@ impl NativeRouter {
                     }
                     Some(Waiting::Release { room }) => {
                         // A release should always fail through HoldFailed, but
-                        // an outbox-level error must not strand the room.
-                        self.pending_rooms.insert(room);
+                        // an outbox-level error follows the same newest-id
+                        // rule so a superseded failure cannot re-pend the room.
+                        if self.latest_release.get(&room) == Some(&id) {
+                            self.pending_rooms.insert(room);
+                        }
                         notices
                             .push((format!("native delivery: {error}"), NoticeSeverity::Failure));
                     }
@@ -4745,5 +4765,96 @@ mod tests {
             "release_revived_hold removes eagerly"
         );
         assert_eq!(release_waiters(&router), 1);
+    }
+
+    /// Two releases in flight, the older failing and the newer succeeding:
+    /// the late failure must not re-pend the room or stale-hold its mail.
+    #[test]
+    fn overlapping_releases_fail_then_succeed_leave_the_room_released() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        router.mark_pending(0).unwrap();
+        router
+            .send(&mut mailroom, "Room X", 0, "held", None)
+            .unwrap();
+        // Both releases are queued before any reply is drained. The first
+        // write fails; the second succeeds and adopts the held mail.
+        crate::native_outbox::fail_release_pending_at(&path);
+        router.clear_pending(0).unwrap();
+        router.clear_pending(0).unwrap();
+        settle_release(&mut router, &mut mailroom);
+        assert!(
+            !router.is_pending(0),
+            "the newer successful release wins over the old failure"
+        );
+        // A following Schedule must not stale-hold the adopted mail.
+        router.send_schedule(false, false).unwrap();
+        pump(&mut router, &mut mailroom, false, false, |view| {
+            view.summary().contains("ACCEPTED by OpenCode")
+        });
+        let saved = crate::native_outbox::Outbox::startup_messages(&path);
+        let row = saved.iter().find(|m| m.text.contains("held")).unwrap();
+        assert!(
+            !matches!(&row.status, Status::Queued { hold: Some(reason) } if reason == STALE_HOLD)
+                && !matches!(&row.status, Status::Failed { reason } if reason == STALE_HOLD),
+            "the adopted mail was stale-held: {:?}",
+            row.status
+        );
+    }
+
+    /// Two releases in flight, the older succeeding and the newer failing:
+    /// the newest failure is still current, so it restores the pending mark.
+    #[test]
+    fn overlapping_releases_succeed_then_fail_leave_the_room_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        router.mark_pending(0).unwrap();
+        // Only the SECOND write fails: the older success must not suppress
+        // the newer failure's restore.
+        crate::native_outbox::fail_release_pending_nth(&path, 2);
+        router.clear_pending(0).unwrap();
+        router.clear_pending(0).unwrap();
+        settle_release(&mut router, &mut mailroom);
+        assert!(
+            router.is_pending(0),
+            "the newest release failed, so the room is pending again"
+        );
+    }
+
+    /// A newer pending report supersedes a release still in flight: its late
+    /// failure neither restores the mark a second time nor undoes it.
+    #[test]
+    fn a_mark_pending_after_a_release_is_not_undone_by_the_old_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let a = launch(root.path(), cwd.path(), "a", 1, 1);
+        let path = state_path(root.path());
+        let mut router = NativeRouter::start(path.clone(), vec![entry(&a, 0, "Room A")]).unwrap();
+        let mut mailroom = Mailroom::new(50);
+        router.mark_pending(0).unwrap();
+        crate::native_outbox::fail_release_pending_at(&path);
+        router.clear_pending(0).unwrap();
+        // A new report marks the room pending again while the old release is
+        // still in flight.
+        router.mark_pending(0).unwrap();
+        assert!(router.is_pending(0));
+        settle_release(&mut router, &mut mailroom);
+        assert!(
+            router.is_pending(0),
+            "the newer mark survives the superseded failure"
+        );
+        assert_eq!(
+            router.pending_rooms.len(),
+            1,
+            "the mark is present exactly once"
+        );
     }
 }

@@ -3205,31 +3205,46 @@ pub(crate) fn fail_pending_hold_at(path: &Path) {
     *guard = Some(path.to_path_buf());
 }
 
-/// Test-only: the one outbox path whose next release write must fail, so a
-/// failed single write can be driven without breaking the disk.
+/// Test-only: the one outbox path whose nth release write must fail, so two
+/// overlapping releases can be driven as fail-then-succeed or
+/// succeed-then-fail without breaking the disk.
 #[cfg(test)]
-static RELEASE_PENDING_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static RELEASE_PENDING_FAILURE: std::sync::Mutex<Option<(PathBuf, usize)>> =
+    std::sync::Mutex::new(None);
 
-/// Test-only: reports and disarms a release failure armed for `path`.
+/// Test-only: counts down to and disarms the armed release failure for `path`.
 #[cfg(test)]
 fn take_release_pending_failure(path: &Path) -> bool {
     let mut guard = RELEASE_PENDING_FAILURE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_deref() == Some(path) {
-        *guard = None;
-        return true;
+    let Some((armed, remaining)) = guard.as_mut() else {
+        return false;
+    };
+    if armed.as_path() != path {
+        return false;
     }
-    false
+    if *remaining > 1 {
+        *remaining -= 1;
+        return false;
+    }
+    *guard = None;
+    true
 }
 
 /// Test-only: makes the next release write for this outbox fail.
 #[cfg(test)]
 pub(crate) fn fail_release_pending_at(path: &Path) {
+    fail_release_pending_nth(path, 1);
+}
+
+/// Test-only: makes the nth release write for this outbox fail.
+#[cfg(test)]
+pub(crate) fn fail_release_pending_nth(path: &Path, nth: usize) {
     let mut guard = RELEASE_PENDING_FAILURE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(path.to_path_buf());
+    *guard = Some((path.to_path_buf(), nth.max(1)));
 }
 
 /// Test-only: the one outbox path whose next schedule must fail, so a
