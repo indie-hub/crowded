@@ -2189,17 +2189,15 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
-    /// A non-final hold keeps blocking its lane exactly as before: the vendors'
-    /// own "inspect before retry" reasons and unknown older reasons are not
-    /// final-hold decisions, so later mail must not pass a head that is known
-    /// not to have been sent.
+    /// A non-final non-OpenCode hold keeps blocking its lane exactly as before:
+    /// Codex's own "inspect before retry" reason, routing failures and unknown
+    /// older reasons are not final-hold decisions, so later mail must not pass
+    /// a head that is known not to have been sent.
     #[test]
     fn a_non_final_held_head_still_blocks_later_mail() {
         for reason in [
             "Codex room binding changed; inspect before retry",
             "the Codex room process is no longer running; mail was not sent",
-            "native room binding changed; inspect before retry",
-            "native room is not bound",
             "native routing is unavailable",
             "an older build stored this reason",
         ] {
@@ -2603,6 +2601,94 @@ mod tests {
         }));
     }
 
+    /// Legacy OpenCode never-sent holds are released exactly once on load: the
+    /// three verbatim reasons become Failed and are saved, a non-legacy hold on
+    /// another room is untouched, and the room's next mail still goes out.
+    #[test]
+    fn legacy_open_code_holds_fail_on_open_and_later_mail_still_delivers() {
+        fn status_of(outbox: &Outbox, id: &str) -> Status {
+            outbox
+                .state
+                .messages
+                .iter()
+                .find(|message| message.id == id)
+                .unwrap()
+                .status
+                .clone()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let a = binding("a", 1);
+        let b = binding("b", 1);
+        let row = |id: &str, bound: &Binding, hold: &str| {
+            serde_json::json!({
+                "id": id,
+                "source": "s",
+                "destination": bound.room,
+                "binding": bound,
+                "text": "old",
+                "hash": format!("{:x}", Sha256::digest(b"old")),
+                "created_ms": 0u128,
+                "sequence": 1u64,
+                "attempts": [],
+                "receipt": null,
+                "status": {"Queued": {"hold": hold}},
+            })
+        };
+        let old = serde_json::json!({
+            "messages": [
+                row("r1", &a, "OpenCode request was not sent; inspect the binding before retry"),
+                row("r2", &a, "native room is not bound"),
+                row("r3", &a, "native room binding changed; inspect before retry"),
+                row("r4", &b, "an older build stored this reason"),
+            ],
+            "sequences": {"a": 3, "b": 1},
+        });
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut outbox = Outbox::open(&path, 8, 8, 1).unwrap();
+        for id in ["r1", "r2", "r3"] {
+            assert!(
+                matches!(status_of(&outbox, id), Status::Failed { .. }),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            status_of(&outbox, "r4"),
+            Status::Queued {
+                hold: Some("an older build stored this reason".into())
+            }
+        );
+        assert_eq!(outbox.state.counters.failed, 3);
+
+        let bindings = HashMap::from([("a".to_owned(), a.clone()), ("b".to_owned(), b.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next = outbox.enqueue("s".into(), a, "new".into()).unwrap().id;
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(status_of(&outbox, &next), Status::Accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            status_of(&outbox, "r4"),
+            Status::Queued {
+                hold: Some("an older build stored this reason".into())
+            }
+        );
+
+        drop(outbox);
+        let reopened = Outbox::open(&path, 8, 8, 1).unwrap();
+        assert_eq!(reopened.state.counters.failed, 3);
+        assert!(reopened.state.messages.iter().any(|m| m.id == "r1"
+            && m.status
+                == Status::Failed {
+                    reason:
+                        "OpenCode request was not sent; inspect the binding before retry".into()
+                }));
+    }
+
     /// A relaunch makes old mail dead; it becomes a visible terminal row once,
     /// while a newer message to the new launch still goes out.
     #[test]
@@ -2759,6 +2845,14 @@ mod tests {
 /// this separate bound keeps it from growing without limit. Nothing is evicted;
 /// reaching it refuses new mail with a clear error.
 const STALE_HELD_LIMIT: usize = 1000;
+
+/// OpenCode never-sent holds written by older builds. No later build produces
+/// them and nothing can release them within a launch, so they terminate on load.
+const LEGACY_OPEN_CODE_HOLDS: [&str; 3] = [
+    "OpenCode request was not sent; inspect the binding before retry",
+    "native room is not bound",
+    "native room binding changed; inspect before retry",
+];
 
 /// Finished work kept only as history: it never counts as live work.
 fn is_history(status: &Status) -> bool {
@@ -3264,14 +3358,26 @@ impl Outbox {
         }) {
             return Err(io::Error::other("invalid outbox state"));
         }
+        let mut migrated = 0u64;
         let recovered = state.messages.iter_mut().fold(false, |changed, m| {
             if m.status == Status::Sending {
                 m.status = Status::Uncertain;
                 true
+            } else if let Status::Queued { hold: Some(reason) } = &m.status {
+                if LEGACY_OPEN_CODE_HOLDS.contains(&reason.as_str()) {
+                    m.status = Status::Failed {
+                        reason: reason.clone(),
+                    };
+                    migrated += 1;
+                    true
+                } else {
+                    changed
+                }
             } else {
                 changed
             }
         });
+        state.counters.failed += migrated;
         let (tx, rx) = mpsc::channel();
         let outbox = Self {
             path: path.into(),
@@ -3722,10 +3828,10 @@ impl Outbox {
                 // unconfirmed - does not stand in front of newer mail either:
                 // nothing would release it, so blocking would strand the room
                 // until a relaunch. The row keeps its reason and attempt and is
-                // never offered again. Any other non-retryable hold (OpenCode
-                // and Codex reasons, routing failures, older unknown reasons)
-                // keeps blocking, and so does pending mail, which a retarget
-                // still sends.
+                // never offered again. Any other non-retryable hold (Codex
+                // reasons, routing failures, older unknown reasons) keeps
+                // blocking, and so does pending mail, which a retarget still
+                // sends.
                 Status::Queued { hold: Some(reason) } if is_final_hold(reason) => {}
                 // A message that may already have arrived is never resent, and
                 // it does not hold the room's later mail: nothing can settle it

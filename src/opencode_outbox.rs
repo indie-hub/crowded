@@ -71,8 +71,11 @@ fn map_delivery(delivery: Delivery, id: String) -> AdapterResult {
             AdapterResult::Failed("OpenCode message ID conflicts with stored content".into())
         }
         Delivery::Rejected(reason) => AdapterResult::Failed(reason),
-        Delivery::NotSent => AdapterResult::Dropped(
-            "OpenCode request was not sent; inspect the binding before retry".into(),
+        Delivery::NotSent => AdapterResult::Failed(
+            "OpenCode server could not be reached; the message was not sent".into(),
+        ),
+        Delivery::TooLarge => AdapterResult::Failed(
+            "OpenCode message is too large to send (over 128 KiB); it was not sent".into(),
         ),
         Delivery::Uncertain => AdapterResult::Uncertain,
     }
@@ -87,10 +90,10 @@ impl Adapter for OpenCodeAdapter {
             return AdapterResult::Failed("message content hash mismatch".into());
         }
         let Some((binding, server)) = self.rooms.get(&message.destination) else {
-            return AdapterResult::Dropped("native room is not bound".into());
+            return AdapterResult::Failed("native room is not bound".into());
         };
         if binding != &message.binding || message.destination != binding.room {
-            return AdapterResult::Dropped(
+            return AdapterResult::Failed(
                 "native room binding changed; inspect before retry".into(),
             );
         }
@@ -112,6 +115,7 @@ impl Adapter for OpenCodeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_outbox::Status;
 
     #[test]
     fn stable_id_and_delivery_states() {
@@ -137,11 +141,44 @@ mod tests {
         ));
         assert!(matches!(
             map_delivery(Delivery::NotSent, "id".into()),
-            AdapterResult::Dropped(_)
+            AdapterResult::Failed(reason)
+                if reason == "OpenCode server could not be reached; the message was not sent"
+        ));
+        assert!(matches!(
+            map_delivery(Delivery::TooLarge, "id".into()),
+            AdapterResult::Failed(reason)
+                if reason == "OpenCode message is too large to send (over 128 KiB); it was not sent"
         ));
         assert!(matches!(
             map_delivery(Delivery::Uncertain, "id".into()),
             AdapterResult::Uncertain
+        ));
+    }
+
+    #[test]
+    fn an_unbound_room_fails_instead_of_holding() {
+        let adapter = OpenCodeAdapter::new(vec![]).unwrap();
+        let message = Message {
+            id: "a".repeat(64),
+            source: "s".into(),
+            destination: "room-a".into(),
+            binding: Binding {
+                room: "room-a".into(),
+                session: "ses_a".into(),
+                endpoint: "endpoint".into(),
+                generation: 1,
+            },
+            text: "hello".into(),
+            hash: format!("{:x}", Sha256::digest(b"hello")),
+            created_ms: 0,
+            sequence: 1,
+            attempts: Vec::new(),
+            receipt: None,
+            status: Status::Sending,
+        };
+        assert!(matches!(
+            adapter.send(message),
+            AdapterResult::Failed(reason) if reason == "native room is not bound"
         ));
     }
 }

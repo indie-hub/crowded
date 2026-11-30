@@ -32,11 +32,13 @@ pub(crate) enum Delivery {
     Conflict,
     Rejected(String),
     NotSent,
+    TooLarge,
     Uncertain,
 }
 
 enum RequestError {
     NotSent,
+    TooLarge,
     Uncertain,
 }
 
@@ -103,7 +105,7 @@ impl Client {
             .map(|v| serde_json::to_vec(v).unwrap())
             .unwrap_or_default();
         if payload.len() > MAX_REQUEST {
-            return Err(RequestError::NotSent);
+            return Err(RequestError::TooLarge);
         }
         let mut stream = TcpStream::connect_timeout(&SocketAddr::V4(self.address), self.timeout)
             .map_err(|_| RequestError::NotSent)?;
@@ -211,6 +213,7 @@ impl Client {
             json!({"id": message_id, "text": text, "delivery": "queue", "resume": self.resume});
         match self.request("POST", &path, Some(&body)) {
             Err(RequestError::NotSent) => Delivery::NotSent,
+            Err(RequestError::TooLarge) => Delivery::TooLarge,
             Err(RequestError::Uncertain) => Delivery::Uncertain,
             Ok(response) if (400..500).contains(&response.status) => Delivery::Rejected(format!(
                 "OpenCode returned HTTP {}; check credentials and session",
@@ -1718,7 +1721,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             client.queue("ses_a", "msg_a", &"x".repeat(MAX_REQUEST)),
-            Delivery::NotSent
+            Delivery::TooLarge
         );
         assert_eq!(
             listener.accept().unwrap_err().kind(),
@@ -1965,7 +1968,7 @@ mod tests {
         };
         let mut stale = message.clone();
         stale.binding.generation += 1;
-        assert!(matches!(adapter.send(stale), AdapterResult::Dropped(_)));
+        assert!(matches!(adapter.send(stale), AdapterResult::Failed(_)));
         let mut bad_id = message.clone();
         bad_id.id.pop();
         assert!(matches!(adapter.send(bad_id), AdapterResult::Failed(_)));
@@ -1979,6 +1982,70 @@ mod tests {
         message.text = "changed".into();
         message.hash = format!("{:x}", Sha256::digest(b"changed"));
         assert!(matches!(adapter.send(message), AdapterResult::Failed(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_message_fails_and_a_later_one_to_the_same_room_is_sent() {
+        use crate::native_outbox::{Adapter, AdapterResult, Message, Status};
+        use crate::opencode_outbox::OpenCodeAdapter;
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let id_b = "b".repeat(64);
+        let native_b = format!("msg_{id_b}");
+        let expected_b = native_b.clone();
+        let client = fake(2, move |i, headers, _| {
+            if i == 0 {
+                assert!(headers.starts_with("GET /api/info "));
+                Some(response(200, &json!({"pid": pid})))
+            } else {
+                assert!(headers.starts_with("POST /api/session/ses_a/prompt "));
+                Some(response(200, &json!({"data": item(&expected_b, "hello")})))
+            }
+        });
+        let mut server = Server {
+            child: Mutex::new(Some(child)),
+            #[cfg(windows)]
+            tree: None,
+            client,
+            session: Mutex::new("ses_a".into()),
+            reaped_pid: Mutex::new(None),
+            url: "http://127.0.0.1:1234".into(),
+            binding: Mutex::new(None),
+            server_pid: None,
+            last_probe: Mutex::new(Instant::now()),
+        };
+        let binding = server.claim("room-a".into(), 1).unwrap();
+        let adapter = OpenCodeAdapter::new(vec![(binding.clone(), Arc::new(server))]).unwrap();
+        let message = |id: String, text: String| {
+            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            Message {
+                id,
+                source: "s".into(),
+                destination: binding.room.clone(),
+                binding: binding.clone(),
+                text,
+                hash,
+                created_ms: 0,
+                sequence: 1,
+                attempts: Vec::new(),
+                receipt: None,
+                status: Status::Sending,
+            }
+        };
+        let oversize = message("a".repeat(64), "x".repeat(MAX_REQUEST));
+        assert!(matches!(
+            adapter.send(oversize),
+            AdapterResult::Failed(reason) if reason.contains("too large")
+        ));
+        let normal = message(id_b, "hello".into());
+        assert!(matches!(
+            adapter.send(normal),
+            AdapterResult::Accepted(Some(received)) if received == native_b
+        ));
     }
 
     #[cfg(unix)]

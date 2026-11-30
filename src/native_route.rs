@@ -2203,8 +2203,11 @@ mod tests {
         );
     }
 
+    /// A server that cannot be reached before any byte is sent never got the
+    /// mail: it fails terminally with an honest reason instead of holding the
+    /// room's lane or showing a false HELD line.
     #[test]
-    fn a_dead_server_holds_the_mail_instead_of_losing_or_pasting_it() {
+    fn a_dead_server_fails_the_mail_instead_of_holding_it() {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let a = launch(root.path(), cwd.path(), "a", 1, 1);
@@ -2220,15 +2223,16 @@ mod tests {
             log.borrow().len() == 1
         });
         assert!(
-            matches!(&log.borrow()[0].1, NativeReply::Held(reason) if reason.contains("not sent")),
+            matches!(&log.borrow()[0].1, NativeReply::Failed(reason) if reason.contains("could not be reached")),
             "{:?}",
             log.borrow()[0].1
         );
         let view = mailroom.summary();
         assert!(
-            view.contains("HELD: OpenCode request was not sent"),
+            view.contains("FAILED: OpenCode server could not be reached"),
             "{view}"
         );
+        assert!(!view.contains("HELD:"), "{view}");
         assert!(!view.contains("ACCEPTED"), "{view}");
     }
 
@@ -2447,8 +2451,10 @@ mod tests {
         assert!(view.contains("HELD: sent for an earlier launch"), "{view}");
     }
 
+    /// An unbound room is proven never to have received the mail: the switching
+    /// adapter fails it terminally and writes nothing to any room's terminal.
     #[test]
-    fn the_switching_adapter_sends_nothing_for_a_room_it_does_not_know() {
+    fn the_switching_adapter_fails_for_a_room_it_does_not_know() {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let a = launch(root.path(), cwd.path(), "a", 1, 1);
@@ -2476,7 +2482,10 @@ mod tests {
             receipt: None,
             status: Status::Sending,
         };
-        assert!(matches!(adapter.send(message), AdapterResult::Dropped(_)));
+        assert!(matches!(
+            adapter.send(message),
+            AdapterResult::Failed(reason) if reason == "native room is not bound"
+        ));
         assert!(texts(&a).is_empty());
     }
 
