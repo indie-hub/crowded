@@ -1270,66 +1270,31 @@ fn crowded_pulse_hook(state: &str, windows_command: bool) -> Value {
     hook
 }
 
-/// Drops the entries Crowded itself wrote for the three task tools: the
-/// pre-0.43.1 top-level keys and the 0.43.1-0.52.0 PreToolUse matchers. A
-/// handler that is not exactly a Crowded pulse (a user's own hook under the
-/// same key, say) stays.
+/// The exact entries Crowded wrote for one task tool: the pre-0.43.1 top-level
+/// key and the 0.43.1-0.52.0 PreToolUse matcher, in the shape the vendor got.
+fn legacy_task_entries(tool: &str, state: &str, windows_command: bool) -> (Value, Value) {
+    let hook = crowded_pulse_hook(state, windows_command);
+    let top_level = serde_json::json!({ "hooks": [hook.clone()] });
+    let matcher = serde_json::json!({ "matcher": tool, "hooks": [hook] });
+    (top_level, matcher)
+}
+
+/// Drops the entries Crowded itself wrote for the three task tools. Any
+/// difference in shape, such as a changed timeout or an extra field, means a
+/// user touched it and it stays.
 fn remove_legacy_task_hooks(hooks: &mut serde_json::Map<String, Value>, windows_command: bool) {
     for (tool, state) in LEGACY_TASK_HOOKS {
+        let (top_level, matcher) = legacy_task_entries(tool, state, windows_command);
         if let Some(Value::Array(handlers)) = hooks.get_mut(tool) {
-            handlers
-                .retain(|handler| !is_crowded_pulse_entry(handler, state, windows_command, None));
+            // An entry identical to one Crowded wrote is treated as Crowded's.
+            handlers.retain(|handler| handler != &top_level);
             if handlers.is_empty() {
                 hooks.remove(tool);
             }
         }
         if let Some(Value::Array(handlers)) = hooks.get_mut("PreToolUse") {
-            handlers.retain(|handler| {
-                !is_crowded_pulse_entry(handler, state, windows_command, Some(tool))
-            });
+            handlers.retain(|handler| handler != &matcher);
         }
-    }
-}
-
-/// True when `entry` is exactly the handler Crowded wrote for one pulse: one
-/// command hook running `pulse <state> --hook-stdin`, under the given matcher
-/// when it was a PreToolUse matcher. `timeout` and `commandWindows` may be
-/// absent because older releases did not always write them.
-fn is_crowded_pulse_entry(
-    entry: &Value,
-    state: &str,
-    windows_command: bool,
-    matcher: Option<&str>,
-) -> bool {
-    let Some(object) = entry.as_object() else {
-        return false;
-    };
-    let entry_matcher = match object.get("matcher") {
-        None => None,
-        Some(Value::String(matcher)) => Some(matcher.as_str()),
-        Some(_) => return false,
-    };
-    if entry_matcher != matcher {
-        return false;
-    }
-    let Some(handlers) = object.get("hooks").and_then(Value::as_array) else {
-        return false;
-    };
-    let [hook] = handlers.as_slice() else {
-        return false;
-    };
-    let Some(hook) = hook.as_object() else {
-        return false;
-    };
-    if hook.get("type").and_then(Value::as_str) != Some("command") {
-        return false;
-    }
-    if hook.get("command").and_then(Value::as_str) != Some(crowded_pulse_command(state).as_str()) {
-        return false;
-    }
-    match hook.get("commandWindows").and_then(Value::as_str) {
-        None => true,
-        Some(windows) => windows_command && windows == crowded_pulse_windows_command(state),
     }
 }
 
@@ -3030,75 +2995,90 @@ export const CrowdedPulse = async () => {
         }
     }
 
+    fn merged_hooks(original: Option<&str>, vendor: Vendor, path: &str) -> Value {
+        let generated = merge_hooks(original, Path::new(path), vendor).unwrap();
+        serde_json::from_str(&generated).unwrap()
+    }
+
     #[test]
-    fn legacy_top_level_task_pulse_entries_are_removed_but_user_hooks_survive() {
-        let original = r#"{"hooks":{
+    fn each_historical_task_pulse_shape_is_removed() {
+        let claude = r#"{"hooks":{
             "TaskCreate":[{"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse working --hook-stdin","timeout":3}]}],
-            "TodoWrite":[
-                {"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin"}]},
-                {"hooks":[{"type":"command","command":"user-hook"}]}
+            "TaskUpdate":[{"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin","timeout":3}]}],
+            "TodoWrite":[{"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin","timeout":3}]}],
+            "PreToolUse":[
+                {"matcher":"TaskCreate","hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse working --hook-stdin","timeout":3}]},
+                {"matcher":"TaskUpdate","hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin","timeout":3}]},
+                {"matcher":"TodoWrite","hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin","timeout":3}]}
             ]
         }}"#;
-        let generated = merge_hooks(
-            Some(original),
-            Path::new(".claude/settings.local.json"),
-            Vendor::Claude,
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&generated).unwrap();
-        assert!(value["hooks"].get("TaskCreate").is_none());
-        let todo = value["hooks"]["TodoWrite"].as_array().unwrap();
-        assert_eq!(todo.len(), 1);
-        assert_eq!(todo[0]["hooks"][0]["command"], "user-hook");
-    }
+        let value = merged_hooks(Some(claude), Vendor::Claude, ".claude/settings.local.json");
+        for key in ["TaskCreate", "TaskUpdate", "TodoWrite"] {
+            assert!(value["hooks"].get(key).is_none(), "`{key}` must be gone");
+        }
+        // Only the catch-all PreToolUse pulse is left.
+        assert_eq!(value["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
 
-    #[test]
-    fn legacy_codex_task_pulse_entries_with_command_windows_are_removed() {
-        let original = r#"{"hooks":{"TodoWrite":[{"hooks":[{
-            "type":"command",
-            "command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin",
-            "commandWindows":"& \"$env:CROWDED_BIN\" pulse thinking --hook-stdin",
-            "timeout":3
-        }]}]}}"#;
-        let generated = merge_hooks(
-            Some(original),
-            Path::new(".codex/hooks.json"),
-            Vendor::Codex,
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&generated).unwrap();
+        let codex = r#"{"hooks":{
+            "TodoWrite":[{"hooks":[{
+                "type":"command",
+                "command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin",
+                "commandWindows":"& \"$env:CROWDED_BIN\" pulse thinking --hook-stdin",
+                "timeout":3
+            }]}],
+            "PreToolUse":[
+                {"matcher":"TodoWrite","hooks":[{
+                    "type":"command",
+                    "command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin",
+                    "commandWindows":"& \"$env:CROWDED_BIN\" pulse thinking --hook-stdin",
+                    "timeout":3
+                }]}
+            ]
+        }}"#;
+        let value = merged_hooks(Some(codex), Vendor::Codex, ".codex/hooks.json");
         assert!(value["hooks"].get("TodoWrite").is_none());
+        assert_eq!(value["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     }
 
     #[test]
-    fn legacy_task_matchers_are_removed_but_user_pretooluse_hooks_survive() {
-        let original = r#"{"hooks":{"PreToolUse":[
-            {"matcher":"TodoWrite","hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin","timeout":3}]},
-            {"matcher":"TodoWrite","hooks":[{"type":"command","command":"user-hook"}]},
-            {"matcher":"Bash","hooks":[{"type":"command","command":"user-bash"}]}
-        ]}}"#;
-        let generated = merge_hooks(
-            Some(original),
-            Path::new(".claude/settings.local.json"),
-            Vendor::Claude,
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&generated).unwrap();
-        let entries = value["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(entries.len(), 3);
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry["hooks"][0]["command"] == "user-hook")
+    fn a_task_pulse_entry_that_differs_in_any_way_survives() {
+        let claude = r#"{"hooks":{
+            "TaskCreate":[
+                {"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse working --hook-stdin","timeout":99}]},
+                {"hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse working --hook-stdin","timeout":3,"statusMessage":"mine"}]}
+            ],
+            "PreToolUse":[
+                {"matcher":"TaskCreate","hooks":[{"type":"command","command":"\"$CROWDED_BIN\" pulse working --hook-stdin","timeout":99}]},
+                {"matcher":"Bash","hooks":[{"type":"command","command":"user-bash"}]}
+            ]
+        }}"#;
+        let value = merged_hooks(Some(claude), Vendor::Claude, ".claude/settings.local.json");
+        assert_eq!(
+            value["hooks"]["TaskCreate"].as_array().unwrap().len(),
+            2,
+            "an edited timeout and an extra field must both stay"
         );
+        let entries = value["hooks"]["PreToolUse"].as_array().unwrap();
+        // The catch-all pulse, the matcher with the edited timeout, and Bash.
+        assert_eq!(entries.len(), 3);
         assert!(
             entries
                 .iter()
                 .any(|entry| entry["hooks"][0]["command"] == "user-bash")
         );
-        assert!(!entries.iter().any(|entry| {
-            entry["hooks"][0]["command"] == "\"$CROWDED_BIN\" pulse thinking --hook-stdin"
-        }));
+
+        let codex = r#"{"hooks":{"TodoWrite":[{"hooks":[{
+            "type":"command",
+            "command":"\"$CROWDED_BIN\" pulse thinking --hook-stdin",
+            "commandWindows":7,
+            "timeout":3
+        }]}]}}"#;
+        let value = merged_hooks(Some(codex), Vendor::Codex, ".codex/hooks.json");
+        assert_eq!(
+            value["hooks"]["TodoWrite"].as_array().unwrap().len(),
+            1,
+            "a non-string commandWindows is not the shape Crowded wrote"
+        );
     }
 
     #[test]
