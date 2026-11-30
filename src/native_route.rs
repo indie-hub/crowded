@@ -149,7 +149,11 @@ impl Adapter for SwitchAdapter {
     fn send(&self, message: Message) -> AdapterResult {
         let adapter = match self.current.lock() {
             Ok(current) => Arc::clone(&current),
-            Err(_) => return AdapterResult::Dropped("native routing is unavailable".into()),
+            Err(_) => {
+                return AdapterResult::Failed(
+                    "native routing is unavailable; the message was not sent".into(),
+                );
+            }
         };
         adapter.send(message)
     }
@@ -3242,7 +3246,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_mail_is_refused_and_held_after_the_bound_process_exits() {
+    fn codex_mail_is_refused_and_fails_after_the_bound_process_exits() {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let count = root.path().join("count");
@@ -3268,7 +3272,7 @@ mod tests {
             .unwrap();
         pump_for(&mut router, &mut mailroom, true, false, 300);
 
-        // The room's process is gone: new mail is refused and saved mail is held.
+        // The room's process is gone: new mail is refused and saved mail fails.
         router.set_codex_live(0, false);
         let error = router
             .send(&mut mailroom, "Sender", 0, "after exit", None)
@@ -3279,7 +3283,7 @@ mod tests {
         assert!(
             mailroom
                 .summary()
-                .contains("HELD: the Codex room process is no longer running"),
+                .contains("FAILED: the Codex room process is no longer running"),
             "{}",
             mailroom.summary()
         );
@@ -4469,5 +4473,43 @@ mod tests {
     #[test]
     fn settlement_runs_while_fused() {
         settlement_runs_while(false, true);
+    }
+
+    /// A poisoned routing lock means no room ever received the mail, so it
+    /// fails terminally instead of holding the room's lane forever.
+    #[test]
+    fn a_poisoned_routing_lock_fails_the_message_with_an_honest_reason() {
+        use sha2::{Digest, Sha256};
+
+        let adapter = Arc::new(SwitchAdapter::new(Vec::new()).unwrap());
+        let poisoner = Arc::clone(&adapter);
+        let _ = thread::spawn(move || {
+            let _guard = poisoner.current.lock().unwrap();
+            panic!("poison routing");
+        })
+        .join();
+        let message = Message {
+            id: "a".repeat(64),
+            source: "s".into(),
+            destination: "room".into(),
+            binding: Binding {
+                room: "room".into(),
+                session: "ses".into(),
+                endpoint: "endpoint".into(),
+                generation: 1,
+            },
+            text: "hello".into(),
+            hash: format!("{:x}", Sha256::digest(b"hello")),
+            created_ms: 0,
+            sequence: 1,
+            attempts: Vec::new(),
+            receipt: None,
+            status: Status::Sending,
+        };
+        assert!(matches!(
+            adapter.send(message),
+            AdapterResult::Failed(reason)
+                if reason == "native routing is unavailable; the message was not sent"
+        ));
     }
 }

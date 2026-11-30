@@ -6508,7 +6508,7 @@ fn a_reaped_child_is_marked_dead_before_the_native_outbox_is_ticked() {
         false,
     );
     pump_router(&mut router, &mut mailroom, |view| {
-        view.contains("HELD: the Codex room process is no longer running")
+        view.contains("FAILED: the Codex room process is no longer running")
     });
     assert!(!count.exists(), "mail was sent to a dead room's thread");
 

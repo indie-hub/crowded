@@ -52,8 +52,13 @@ const POLL: Duration = Duration::from_millis(20);
 pub(crate) enum Delivery {
     Accepted,
     Rejected(String),
-    NotSent,
+    Failed(String),
     Uncertain,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_PIPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One room's exact queue target: the CLI to run, its directory and
@@ -388,23 +393,45 @@ fn wait(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> 
 /// Runs one queue command and classifies the outcome from its own evidence.
 pub(crate) fn deliver(room: &Room, text: &str, timeout: Duration) -> Delivery {
     if !valid_thread(&room.thread) {
-        return Delivery::NotSent;
+        return Delivery::Failed("the Codex thread id is invalid; the message was not sent".into());
     }
     let arguments = arguments(&room.thread, text);
     let mut process = match command_for(&room.program, &arguments, &room.cwd, &room.variables) {
         Ok(process) => process,
-        Err(_) => return Delivery::NotSent,
+        Err(_) => {
+            return Delivery::Failed(
+                "could not resolve the Codex queue command; the message was not sent".into(),
+            );
+        }
     };
     let mut child = match spawn_retrying_text_busy(&mut process) {
         Ok(child) => child,
-        Err(_) => return Delivery::NotSent,
+        Err(error) => {
+            // Windows reports ERROR_FILENAME_EXCED_RANGE (206) for an argv it
+            // cannot build; the other platform reports ArgumentListTooLong.
+            let too_large = error.kind() == io::ErrorKind::ArgumentListTooLong
+                || (cfg!(windows) && error.raw_os_error() == Some(206));
+            return Delivery::Failed(
+                if too_large {
+                    "the message is too large for a Codex command line; it was not sent"
+                } else {
+                    "the Codex queue command could not be started; the message was not sent"
+                }
+                .into(),
+            );
+        }
     };
+    #[cfg(test)]
+    if DROP_PIPES.with(|flag| flag.get()) {
+        let _ = child.stdout.take();
+        let _ = child.stderr.take();
+    }
     let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
         (Some(stdout), Some(stderr)) => (drain(stdout), drain(stderr)),
         _ => {
             let _ = child.kill();
             let _ = child.wait();
-            return Delivery::NotSent;
+            return Delivery::Uncertain;
         }
     };
     let deadline = Instant::now() + timeout;
@@ -528,24 +555,21 @@ impl CodexAdapter {
             return AdapterResult::Failed("message content hash mismatch".into());
         }
         let Some((binding, room)) = self.rooms.get(&message.destination) else {
-            return AdapterResult::Dropped("Codex room is not bound".into());
+            return AdapterResult::Failed("Codex room is not bound".into());
         };
         if binding != &message.binding {
-            return AdapterResult::Dropped(
+            return AdapterResult::Failed(
                 "Codex room binding changed; inspect before retry".into(),
             );
         }
         if !room.live.load(Ordering::SeqCst) {
-            return AdapterResult::Dropped(
+            return AdapterResult::Failed(
                 "the Codex room process is no longer running; mail was not sent".into(),
             );
         }
         match deliver(room, &message.text, self.wait) {
             Delivery::Accepted => AdapterResult::Accepted(None),
-            Delivery::Rejected(reason) => AdapterResult::Failed(reason),
-            Delivery::NotSent => AdapterResult::Dropped(
-                "the codex queue command was not started; inspect the room before retry".into(),
-            ),
+            Delivery::Rejected(reason) | Delivery::Failed(reason) => AdapterResult::Failed(reason),
             Delivery::Uncertain => AdapterResult::Uncertain,
         }
     }
@@ -1026,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_thread_or_missing_program_never_starts_a_command() {
+    fn an_invalid_thread_or_missing_program_fails_without_starting_a_command() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let marker = dir.join("ran");
@@ -1036,7 +1060,7 @@ mod tests {
             room.thread = thread.into();
             assert_eq!(
                 deliver(&room, "hello", Duration::from_secs(5)),
-                Delivery::NotSent,
+                Delivery::Failed("the Codex thread id is invalid; the message was not sent".into()),
                 "{thread}"
             );
         }
@@ -1044,9 +1068,42 @@ mod tests {
         room.program = dir.join("missing").into_os_string();
         assert_eq!(
             deliver(&room, "hello", Duration::from_secs(5)),
-            Delivery::NotSent
+            Delivery::Failed(
+                "the Codex queue command could not be started; the message was not sent".into()
+            )
         );
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_argument_fails_without_starting_a_command() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let marker = dir.join("ran");
+        let program = stub(dir, "codex", &format!("touch '{}'", marker.display()));
+        assert_eq!(
+            deliver(
+                &room_for(&program, dir),
+                &"x".repeat(2 * 1024 * 1024),
+                Duration::from_secs(5)
+            ),
+            Delivery::Failed(
+                "the message is too large for a Codex command line; it was not sent".into()
+            )
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn missing_pipes_after_a_spawn_are_uncertain() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let program = stub(dir, "codex", "exit 0");
+        DROP_PIPES.with(|flag| flag.set(true));
+        let delivery = deliver(&room_for(&program, dir), "hello", Duration::from_secs(5));
+        DROP_PIPES.with(|flag| flag.set(false));
+        assert_eq!(delivery, Delivery::Uncertain);
     }
 
     fn message(adapter_room: &Binding, text: &str) -> Message {
@@ -1088,21 +1145,26 @@ mod tests {
         stale.session = "99999999-0000-0000-0000-000000000000".into();
         assert!(matches!(
             adapter.send(message(&stale, "hello")),
-            AdapterResult::Dropped(_)
+            AdapterResult::Failed(reason)
+                if reason == "Codex room binding changed; inspect before retry"
         ));
         // The same session under another launch generation is not this binding.
         let mut other_generation = adapter_room.clone();
         other_generation.generation += 1;
         assert!(matches!(
             adapter.send(message(&other_generation, "hello")),
-            AdapterResult::Dropped(_)
+            AdapterResult::Failed(reason)
+                if reason == "Codex room binding changed; inspect before retry"
         ));
         let mut wrong_hash = message(&adapter_room, "hello");
         wrong_hash.hash = "wrong".into();
         assert!(matches!(adapter.send(wrong_hash), AdapterResult::Failed(_)));
         let mut unknown = message(&adapter_room, "hello");
         unknown.destination = "4".into();
-        assert!(matches!(adapter.send(unknown), AdapterResult::Dropped(_)));
+        assert!(matches!(
+            adapter.send(unknown),
+            AdapterResult::Failed(reason) if reason == "Codex room is not bound"
+        ));
         assert!(matches!(
             adapter.send(message(&adapter_room, "hello")),
             AdapterResult::Accepted(None)
@@ -1112,8 +1174,110 @@ mod tests {
         live.store(false, Ordering::SeqCst);
         assert!(matches!(
             adapter.send(message(&adapter_room, "hello")),
-            AdapterResult::Dropped(reason) if reason.contains("no longer running")
+            AdapterResult::Failed(reason)
+                if reason == "the Codex room process is no longer running; mail was not sent"
         ));
         assert_eq!(fs::read_to_string(dir.join("count")).unwrap().trim(), "1");
+    }
+
+    /// A proven-never-sent message fails without blocking the room: the next
+    /// message to the same room goes through the outbox and is actually sent.
+    #[test]
+    fn a_dead_room_fails_and_a_later_message_to_the_same_room_is_sent() {
+        use crate::native_outbox::{BackgroundOutbox, Command, Event, Status};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let program = stub(
+            dir,
+            "codex",
+            &format!("printf 'Queued message sub_1 for thread {THREAD}.\\n'"),
+        );
+        let adapter_room = binding("3", THREAD, 1);
+        let codex_room = room_for(&program, dir);
+        let live = Arc::clone(&codex_room.live);
+        let adapter = CodexAdapter::new(vec![(adapter_room.clone(), codex_room)]).unwrap();
+
+        let outbox = BackgroundOutbox::start(dir.join("outbox.json"), 8, 8, 1, Arc::new(adapter));
+        let enqueue = |id: u64, text: &str| {
+            outbox
+                .try_send(
+                    id,
+                    Command::Enqueue {
+                        source: "s".into(),
+                        binding: adapter_room.clone(),
+                        text: text.into(),
+                    },
+                )
+                .ok()
+                .unwrap();
+            match outbox
+                .events
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event
+            {
+                Event::Queued(message) => message.id,
+                _ => panic!("expected a queued message"),
+            }
+        };
+        let bindings = HashMap::from([(adapter_room.room.clone(), adapter_room.clone())]);
+        let mut command_id = 3u64;
+        let schedule = |id: u64| {
+            outbox
+                .try_send(
+                    id,
+                    Command::Schedule {
+                        bindings: bindings.clone(),
+                        paused: false,
+                        fused: false,
+                        pending: Vec::new(),
+                    },
+                )
+                .ok()
+                .unwrap();
+            match outbox
+                .events
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .event
+            {
+                Event::Updated(messages) => messages,
+                _ => panic!("expected an update"),
+            }
+        };
+        let status_of = |messages: &[crate::native_outbox::Message], id: &str| {
+            messages
+                .iter()
+                .find(|message| message.id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+
+        live.store(false, Ordering::SeqCst);
+        let first = enqueue(1, "first");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let messages = schedule(command_id);
+            command_id += 1;
+            if matches!(status_of(&messages, &first), Status::Failed { .. }) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+
+        live.store(true, Ordering::SeqCst);
+        let second = enqueue(2, "second");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let messages = schedule(command_id);
+            command_id += 1;
+            if status_of(&messages, &second) == Status::Accepted {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
     }
 }

@@ -2601,11 +2601,11 @@ mod tests {
         }));
     }
 
-    /// Legacy OpenCode never-sent holds are released exactly once on load: the
-    /// three verbatim reasons become Failed and are saved, a non-legacy hold on
-    /// another room is untouched, and the room's next mail still goes out.
+    /// Legacy never-sent holds are released exactly once on load: the verbatim
+    /// reasons become Failed and are saved, a non-legacy hold on another room is
+    /// untouched, and the room's next mail still goes out.
     #[test]
-    fn legacy_open_code_holds_fail_on_open_and_later_mail_still_delivers() {
+    fn legacy_never_sent_holds_fail_on_open_and_later_mail_still_delivers() {
         fn status_of(outbox: &Outbox, id: &str) -> Status {
             outbox
                 .state
@@ -2616,6 +2616,16 @@ mod tests {
                 .status
                 .clone()
         }
+        const LEGACY: [&str; 8] = [
+            "OpenCode request was not sent; inspect the binding before retry",
+            "native room is not bound",
+            "native room binding changed; inspect before retry",
+            "Codex room is not bound",
+            "Codex room binding changed; inspect before retry",
+            "the Codex room process is no longer running; mail was not sent",
+            "the codex queue command was not started; inspect the room before retry",
+            "native routing is unavailable",
+        ];
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outbox.json");
@@ -2636,31 +2646,33 @@ mod tests {
                 "status": {"Queued": {"hold": hold}},
             })
         };
+        let mut messages: Vec<serde_json::Value> = LEGACY
+            .iter()
+            .enumerate()
+            .map(|(index, reason)| row(&format!("r{index}"), &a, reason))
+            .collect();
+        messages.push(row("other", &b, "an older build stored this reason"));
         let old = serde_json::json!({
-            "messages": [
-                row("r1", &a, "OpenCode request was not sent; inspect the binding before retry"),
-                row("r2", &a, "native room is not bound"),
-                row("r3", &a, "native room binding changed; inspect before retry"),
-                row("r4", &b, "an older build stored this reason"),
-            ],
-            "sequences": {"a": 3, "b": 1},
+            "messages": messages,
+            "sequences": {"a": 9, "b": 1},
         });
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let mut outbox = Outbox::open(&path, 8, 8, 1).unwrap();
-        for id in ["r1", "r2", "r3"] {
+        let mut outbox = Outbox::open(&path, 16, 16, 1).unwrap();
+        for index in 0..LEGACY.len() {
+            let id = format!("r{index}");
             assert!(
-                matches!(status_of(&outbox, id), Status::Failed { .. }),
+                matches!(status_of(&outbox, &id), Status::Failed { .. }),
                 "{id}"
             );
         }
         assert_eq!(
-            status_of(&outbox, "r4"),
+            status_of(&outbox, "other"),
             Status::Queued {
                 hold: Some("an older build stored this reason".into())
             }
         );
-        assert_eq!(outbox.state.counters.failed, 3);
+        assert_eq!(outbox.state.counters.failed, 8);
 
         let bindings = HashMap::from([("a".to_owned(), a.clone()), ("b".to_owned(), b.clone())]);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2672,20 +2684,19 @@ mod tests {
         assert_eq!(status_of(&outbox, &next), Status::Accepted);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            status_of(&outbox, "r4"),
+            status_of(&outbox, "other"),
             Status::Queued {
                 hold: Some("an older build stored this reason".into())
             }
         );
 
         drop(outbox);
-        let reopened = Outbox::open(&path, 8, 8, 1).unwrap();
-        assert_eq!(reopened.state.counters.failed, 3);
-        assert!(reopened.state.messages.iter().any(|m| m.id == "r1"
+        let reopened = Outbox::open(&path, 16, 16, 1).unwrap();
+        assert_eq!(reopened.state.counters.failed, 8);
+        assert!(reopened.state.messages.iter().any(|m| m.id == "r0"
             && m.status
                 == Status::Failed {
-                    reason:
-                        "OpenCode request was not sent; inspect the binding before retry".into()
+                    reason: LEGACY[0].into()
                 }));
     }
 
@@ -2846,12 +2857,18 @@ mod tests {
 /// reaching it refuses new mail with a clear error.
 const STALE_HELD_LIMIT: usize = 1000;
 
-/// OpenCode never-sent holds written by older builds. No later build produces
-/// them and nothing can release them within a launch, so they terminate on load.
-const LEGACY_OPEN_CODE_HOLDS: [&str; 3] = [
+/// Never-sent holds written by older builds. No later build produces them and
+/// nothing can release them within a launch, so they terminate on load. The
+/// strings stay byte-exact even when the current reason is reworded.
+const LEGACY_NEVER_SENT_HOLDS: [&str; 8] = [
     "OpenCode request was not sent; inspect the binding before retry",
     "native room is not bound",
     "native room binding changed; inspect before retry",
+    "Codex room is not bound",
+    "Codex room binding changed; inspect before retry",
+    "the Codex room process is no longer running; mail was not sent",
+    "the codex queue command was not started; inspect the room before retry",
+    "native routing is unavailable",
 ];
 
 /// Finished work kept only as history: it never counts as live work.
@@ -3364,7 +3381,7 @@ impl Outbox {
                 m.status = Status::Uncertain;
                 true
             } else if let Status::Queued { hold: Some(reason) } = &m.status {
-                if LEGACY_OPEN_CODE_HOLDS.contains(&reason.as_str()) {
+                if LEGACY_NEVER_SENT_HOLDS.contains(&reason.as_str()) {
                     m.status = Status::Failed {
                         reason: reason.clone(),
                     };
