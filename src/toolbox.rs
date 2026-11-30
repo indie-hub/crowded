@@ -1429,7 +1429,7 @@ const OPENCODE_PULSE_PLUGIN: &str = r#"export default {
         if (event.type === "session.model.selected") await pulse("ready", event.data.model)
         if (event.type === "session.status" && event.data.status.type === "idle") await pulse("ready")
         if (event.type === "session.execution.succeeded") await pulse("ready")
-        if (event.type === "session.execution.interrupted") await pulse(event.data.reason === "shutdown" ? "offline" : "ready")
+        if (event.type === "session.execution.interrupted" && event.data.reason !== "shutdown") await pulse("ready")
         if (event.type === "session.execution.failed") await pulse("error")
         if (event.type === "session.deleted") await pulse("offline")
       }
@@ -1438,7 +1438,6 @@ const OPENCODE_PULSE_PLUGIN: &str = r#"export default {
     return async () => {
       controller.abort()
       await events.catch(() => {})
-      await pulse("offline")
     }
   },
 }
@@ -2871,6 +2870,24 @@ export const CrowdedPulse = async () => {
         assert!(!path.exists());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_pulse_plugin_stays_quiet_when_the_process_is_alive() {
+        // A real process exit is already resolved by the roster's !online
+        // branch, so the plugin must not report offline on teardown or on a
+        // shutdown interrupt while the process is still alive.
+        let teardown = OPENCODE_PULSE_PLUGIN
+            .split("return async () => {")
+            .nth(1)
+            .expect("pulse plugin teardown");
+        assert!(!teardown.contains("pulse(\"offline\")"));
+        assert!(!OPENCODE_PULSE_PLUGIN.contains("\"shutdown\" ? \"offline\""));
+        assert!(OPENCODE_PULSE_PLUGIN.contains("reason !== \"shutdown\""));
+        assert!(OPENCODE_PULSE_PLUGIN.contains("session.deleted\") await pulse(\"offline\")"));
+        assert!(
+            OPENCODE_PULSE_PLUGIN.contains("session.execution.failed\") await pulse(\"error\")")
+        );
     }
 
     #[test]
