@@ -3717,7 +3717,7 @@ fn stale_transient_pulse_yields_to_a_demonstrably_ready_screen() {
             source: PulseSource::Readiness,
         }
     );
-    // Terminal self-reports stay authoritative even when stale.
+    // An Error self-report stays authoritative even when stale.
     assert_eq!(
         roster_state(
             true,
@@ -3744,6 +3744,66 @@ fn stale_transient_pulse_yields_to_a_demonstrably_ready_screen() {
         ResolvedPulse {
             state: PulseState::Working,
             source: PulseSource::Hook,
+        }
+    );
+}
+
+#[test]
+fn roster_state_stale_offline_yields_to_a_demonstrably_ready_screen() {
+    let now = Instant::now();
+    // A stale offline hook report must not pin a live, ready room offline.
+    assert_eq!(
+        roster_state(
+            true,
+            DeliveryGate::Ready,
+            true,
+            Some(stale_sample(PulseState::Offline)),
+            now
+        ),
+        ResolvedPulse {
+            state: PulseState::Ready,
+            source: PulseSource::Readiness,
+        }
+    );
+    // A fresh offline report, and a stale one with a blocked screen, stay.
+    assert_eq!(
+        roster_state(
+            true,
+            DeliveryGate::Ready,
+            true,
+            Some(sample(PulseState::Offline)),
+            now
+        ),
+        ResolvedPulse {
+            state: PulseState::Offline,
+            source: PulseSource::Hook,
+        }
+    );
+    assert_eq!(
+        roster_state(
+            true,
+            DeliveryGate::Ready,
+            false,
+            Some(stale_sample(PulseState::Offline)),
+            now
+        ),
+        ResolvedPulse {
+            state: PulseState::Offline,
+            source: PulseSource::Hook,
+        }
+    );
+    // A dead child is offline whatever the hook sample said.
+    assert_eq!(
+        roster_state(
+            false,
+            DeliveryGate::Ready,
+            true,
+            Some(stale_sample(PulseState::Offline)),
+            now
+        ),
+        ResolvedPulse {
+            state: PulseState::Offline,
+            source: PulseSource::Offline,
         }
     );
 }

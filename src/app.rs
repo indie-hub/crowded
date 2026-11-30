@@ -825,7 +825,13 @@ fn roster_state(
         };
     };
     match sample.state {
-        // Terminal self-reports stay authoritative.
+        // A stale offline self-report must not pin a live, ready room offline.
+        PulseState::Offline if deliverable && sample.is_stale(now) => ResolvedPulse {
+            state: PulseState::Ready,
+            source: PulseSource::Readiness,
+        },
+        // Terminal self-reports stay authoritative while fresh or when the
+        // screen cannot confirm deliverability. Error stays terminal even stale.
         PulseState::Error | PulseState::Offline => ResolvedPulse {
             state: sample.state,
             source: PulseSource::Hook,
