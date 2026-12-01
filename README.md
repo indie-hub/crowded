@@ -556,6 +556,23 @@ command = "basic-memory"
 args = ["mcp"]
 ```
 
+Context Mode v2 ships its own command instead of `npx`. Pin a v2 tag, use the
+binary as the MCP command, and run `crowded plugin update context-mode` after
+changing the ref:
+
+```toml
+[[plugin]]
+name = "context-mode"
+source = "https://github.com/mksglu/context-mode.git"
+ref = "v2.2.4"
+adapters = true
+
+[[mcp]]
+name = "context-mode"
+command = "context-mode"
+args = []
+```
+
 Manage installed plugins with:
 
 ```console

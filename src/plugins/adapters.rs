@@ -345,13 +345,12 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
         // real Claude plugin from its marketplace. The root is used only when
         // there is no marketplace file, so the Gemini hooks/hooks.json fallback
         // can never be installed as Claude hooks.
-        let claude_root = if target == Path::new(".claude/settings.local.json")
-            && manifest.hooks.is_none()
-        {
-            claude_plugin_root(&installed, name)?
-        } else {
-            None
-        };
+        let claude_root =
+            if target == Path::new(".claude/settings.local.json") && manifest.hooks.is_none() {
+                claude_plugin_root(&installed, name)?
+            } else {
+                None
+            };
         let plugin_root = claude_root.as_deref().unwrap_or(&installed);
         if claude_root.is_some() {
             claude_source = claude_root
@@ -489,10 +488,8 @@ fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf
     if !manifest_path.try_exists()? {
         return Ok(None);
     }
-    let manifest: MarketplaceManifest =
-        serde_json::from_str(&fs::read_to_string(&manifest_path)?).map_err(|error| {
-            invalid_data(format!("invalid {}: {error}", manifest_path.display()))
-        })?;
+    let manifest: MarketplaceManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
+        .map_err(|error| invalid_data(format!("invalid {}: {error}", manifest_path.display())))?;
     let mut sources = manifest
         .plugins
         .iter()
@@ -706,6 +703,7 @@ fn adapter_link_target(name: &str, installed: &Path, source: &Path, file: &OsStr
     }
     #[cfg(not(windows))]
     {
+        let _ = installed;
         PathBuf::from("../../")
             .join(INSTALLS_DIRECTORY)
             .join(name)
@@ -1339,10 +1337,12 @@ mod tests {
         );
 
         let state = enable_adapters(&root, "example").unwrap();
-        assert!(state
-            .links
-            .iter()
-            .any(|link| link.path == Path::new(".opencode/plugins/example.js")));
+        assert!(
+            state
+                .links
+                .iter()
+                .any(|link| link.path == Path::new(".opencode/plugins/example.js"))
+        );
         assert!(root.join(".opencode/plugins/example.js").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1376,10 +1376,12 @@ mod tests {
         assert!(adapter_plan(&root, "example").is_err());
         assert!(enable_adapters(&root, "example").is_err());
         assert!(!root.join(".claude/settings.local.json").exists());
-        assert!(!root
-            .join(INSTALLS_DIRECTORY)
-            .join("example/.crowded-adapters.json")
-            .exists());
+        assert!(
+            !root
+                .join(INSTALLS_DIRECTORY)
+                .join("example/.crowded-adapters.json")
+                .exists()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1416,7 +1418,11 @@ mod tests {
             .iter()
             .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
             .unwrap();
-        assert!(hook_commands(&claude.entries).join(" ").contains("my-own-tool"));
+        assert!(
+            hook_commands(&claude.entries)
+                .join(" ")
+                .contains("my-own-tool")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1442,7 +1448,11 @@ mod tests {
             .iter()
             .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
             .unwrap();
-        assert!(hook_commands(&claude.entries).join(" ").contains("node hooks.js"));
+        assert!(
+            hook_commands(&claude.entries)
+                .join(" ")
+                .contains("node hooks.js")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

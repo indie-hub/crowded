@@ -1104,6 +1104,79 @@ transport = "raw"
         assert_eq!(opencode["mcp"]["memory"]["cwd"], "tools");
     }
 
+    /// Windows code compiles only on CI, so the gate is what Crowded generates,
+    /// not a live client handshake. v2 ships a standalone command; until a
+    /// Windows probe proves a client cannot launch it, no shell wrapper is added.
+    #[test]
+    fn windows_receives_the_literal_mcp_command_and_args() {
+        let rooms = room_specs_from_toml(
+            r#"
+                [[mcp]]
+                name = "context-mode"
+                command = "context-mode"
+                args = ["serve", "a b & c"]
+
+                [[rooms]]
+                command = "claude"
+                transport = "raw"
+
+                [[rooms]]
+                command = "codex"
+                transport = "raw"
+
+                [[rooms]]
+                command = "opencode"
+                transport = "raw"
+            "#,
+        )
+        .unwrap()
+        .specs;
+
+        let claude_json = rooms[0]
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .find(|arg| arg.trim_start().starts_with('{'))
+            .unwrap();
+        let claude: serde_json::Value = serde_json::from_str(&claude_json).unwrap();
+        assert_eq!(
+            claude["mcpServers"]["context-mode"]["command"],
+            "context-mode"
+        );
+        assert_eq!(claude["mcpServers"]["context-mode"]["args"][1], "a b & c");
+
+        let codex: Vec<_> = rooms[1]
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert!(codex.contains(&"mcp_servers.context-mode.command=\"context-mode\"".into()));
+        assert!(codex.contains(&"mcp_servers.context-mode.args=[\"serve\", \"a b & c\"]".into()));
+
+        let opencode: serde_json::Value = serde_json::from_str(
+            rooms[2]
+                .variables
+                .iter()
+                .find(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            opencode["mcp"]["context-mode"]["command"][0],
+            "context-mode"
+        );
+        assert_eq!(opencode["mcp"]["context-mode"]["command"][2], "a b & c");
+        assert!(
+            !serde_json::to_string(&claude)
+                .unwrap()
+                .to_lowercase()
+                .contains("cmd /c")
+        );
+    }
+
     #[test]
     fn remote_mcps_are_adapted_for_each_native_cli() {
         let rooms = room_specs_from_toml(

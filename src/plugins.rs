@@ -1828,6 +1828,107 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
+    fn write_fixture(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_v1_to_v2_update_removes_the_recorded_v1_hooks() {
+        let base = test_directory();
+        let source = base.join("source");
+        let project = base.join("project");
+        fs::create_dir(&project).unwrap();
+        write_fixture(
+            &source.join("crowded-plugin.toml"),
+            "name = \"example\"\nversion = \"1.0.0\"\n",
+        );
+        write_fixture(
+            &source.join(".claude-plugin/plugin.json"),
+            r#"{"name":"example","version":"1.0.0"}"#,
+        );
+        write_fixture(
+            &source.join(".codex-plugin/plugin.json"),
+            r#"{"name":"example","version":"1.0.0","hooks":"./hooks/hooks.json"}"#,
+        );
+        write_fixture(
+            &source.join("hooks/hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node old.js"}]}]}}"#,
+        );
+        write_fixture(
+            &source.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: Example skill\n---\n\nSay hello.\n",
+        );
+        git(&source, &["init", "--quiet"]);
+        git(&source, &["config", "user.name", "Crowded Test"]);
+        git(
+            &source,
+            &["config", "user.email", "crowded@example.invalid"],
+        );
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "v1 fixture"]);
+
+        let source_text = source.to_str().unwrap();
+        assert!(ensure_installed(&project, "example", source_text, None).unwrap());
+        enable_plugin(&project, "example").unwrap();
+        assert!(
+            fs::read_to_string(project.join(".claude/settings.local.json"))
+                .unwrap()
+                .contains("old.js")
+        );
+
+        // The v2 layout: hookless root bundle, marketplace selecting the real
+        // Claude plugin, Gemini conventional hooks that must never be adopted,
+        // and valid Codex hooks beside it.
+        write_fixture(
+            &source.join("crowded-plugin.toml"),
+            "name = \"example\"\nversion = \"2.2.4\"\n",
+        );
+        write_fixture(
+            &source.join(".claude-plugin/plugin.json"),
+            r#"{"name":"example","version":"2.2.4","skills":"./skills/"}"#,
+        );
+        write_fixture(
+            &source.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: Example skill\n---\n\nSay hello.\n",
+        );
+        write_fixture(
+            &source.join(".claude-plugin/marketplace.json"),
+            r#"{"name":"example","plugins":[{"name":"example","source":"./plugins/claude-code"}]}"#,
+        );
+        write_fixture(
+            &source.join("hooks/hooks.json"),
+            r#"{"hooks":{"PreCompress":[{"hooks":[{"type":"command","command":"node hooks.js --agent gemini"}]}]}}"#,
+        );
+        write_fixture(
+            &source.join(".codex-plugin/plugin.json"),
+            r#"{"name":"example","version":"2.2.4","hooks":"./hooks.json"}"#,
+        );
+        write_fixture(
+            &source.join(".codex-plugin/hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node hook.mjs --agent codex"}]}]}}"#,
+        );
+        write_fixture(
+            &source.join("plugins/claude-code/.claude-plugin/plugin.json"),
+            r#"{"name":"example","version":"2.2.4","hooks":"./hooks/claude-code.json"}"#,
+        );
+        write_fixture(
+            &source.join("plugins/claude-code/hooks/claude-code.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node \"${CLAUDE_PLUGIN_ROOT}/hook.mjs\" --agent claude-code"}]}]}}"#,
+        );
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "v2 fixture"]);
+
+        let (_, updated, changed) = update(&project, "example", None).unwrap();
+        assert!(changed);
+        assert_eq!(updated.version, "2.2.4");
+        let claude = fs::read_to_string(project.join(".claude/settings.local.json")).unwrap();
+        assert!(claude.contains("--agent claude-code"), "{claude}");
+        assert!(!claude.contains("old.js"), "{claude}");
+        assert!(!claude.contains("gemini"), "{claude}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
     fn linked_plugin(root: &Path, name: &str, files: &[(&str, bool)]) {
         let installed = root.join(".crowded/plugins").join(name);
         fs::create_dir_all(installed.join(".opencode/plugins")).unwrap();
