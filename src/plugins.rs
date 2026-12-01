@@ -59,6 +59,12 @@ struct InstallRecord {
     skills: Vec<String>,
 }
 
+/// Regenerating managed Codex hooks makes Codex ask for approval again. The
+/// notice is part of the update output, not just the README's general guidance.
+fn codex_reapproval_notice(before: Option<&[u8]>, after: Option<&[u8]>) -> Option<&'static str> {
+    (before != after).then_some("codex hooks changed; approve them again in Codex /hooks")
+}
+
 pub(crate) fn command() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(2);
     let action = args.next().ok_or_else(|| {
@@ -87,6 +93,7 @@ pub(crate) fn command() -> Result<(), Box<dyn std::error::Error>> {
         "update" => {
             let name = args.next().ok_or_else(|| invalid_input(UPDATE_USAGE))?;
             let reference = optional_reference(&mut args, UPDATE_USAGE)?;
+            let codex_before = fs::read(root.join(".codex/hooks.json")).ok();
             let (previous, installed, changed) = update(&root, &name, reference.as_deref())?;
             if changed {
                 println!(
@@ -97,6 +104,12 @@ pub(crate) fn command() -> Result<(), Box<dyn std::error::Error>> {
                     &installed.revision[..installed.revision.len().min(12)],
                     installed.skills.len()
                 );
+                let codex_after = fs::read(root.join(".codex/hooks.json")).ok();
+                if let Some(notice) =
+                    codex_reapproval_notice(codex_before.as_deref(), codex_after.as_deref())
+                {
+                    println!("{notice}");
+                }
             } else {
                 println!(
                     "{} {} is already current ({})",
@@ -1876,6 +1889,17 @@ mod tests {
                 .unwrap()
                 .contains("old.js")
         );
+        {
+            let path = project.join(".claude/settings.local.json");
+            let mut document: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            document["hooks"]["SessionStart"][0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"type": "command", "command": "echo user-migration"}));
+            fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+        }
+        let codex_before = fs::read(project.join(".codex/hooks.json")).ok();
 
         // The v2 layout: hookless root bundle, marketplace selecting the real
         // Claude plugin, Gemini conventional hooks that must never be adopted,
@@ -1926,7 +1950,17 @@ mod tests {
         assert!(claude.contains("--agent claude-code"), "{claude}");
         assert!(!claude.contains("old.js"), "{claude}");
         assert!(!claude.contains("gemini"), "{claude}");
+        assert!(claude.contains("user-migration"), "{claude}");
+        let codex_after = fs::read(project.join(".codex/hooks.json")).ok();
+        assert!(codex_reapproval_notice(codex_before.as_deref(), codex_after.as_deref()).is_some());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_changed_codex_hook_file_adds_a_reapproval_notice() {
+        assert!(codex_reapproval_notice(Some(b"old"), Some(b"new")).is_some());
+        assert!(codex_reapproval_notice(Some(b"same"), Some(b"same")).is_none());
+        assert!(codex_reapproval_notice(None, None).is_none());
     }
 
     fn linked_plugin(root: &Path, name: &str, files: &[(&str, bool)]) {

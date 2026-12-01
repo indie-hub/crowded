@@ -62,6 +62,11 @@ pub(super) struct AdapterHooks {
     entries: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     created: bool,
+    /// The plugin root used when the managed commands were written. v2 hooks
+    /// carry the marketplace-selected subdirectory, not the install root, and
+    /// disable must reconstruct the same ownership prefix to remove them.
+    #[serde(default)]
+    plugin_root: Option<PathBuf>,
 }
 
 struct HookUpdate {
@@ -329,10 +334,10 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
             None,
         ),
     ] {
-        let manifest_path = installed.join(manifest_path);
-        if !manifest_path.try_exists()? {
+        if !installed.join(manifest_path).try_exists()? {
             continue;
         }
+        let manifest_path = safe_plugin_file(&installed, manifest_path)?;
         let manifest = read_native_manifest(&manifest_path)?;
         if manifest.name != name {
             return Err(invalid_data(format!(
@@ -360,7 +365,7 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
         }
         let manifest = match &claude_root {
             Some(selected_root) => {
-                let selected_path = selected_root.join(".claude-plugin/plugin.json");
+                let selected_path = safe_plugin_file(selected_root, ".claude-plugin/plugin.json")?;
                 let selected = read_native_manifest(&selected_path)?;
                 if selected.name != name {
                     return Err(invalid_data(format!(
@@ -410,6 +415,7 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
                 path: target,
                 entries,
                 created: false,
+                plugin_root: Some(plugin_root.to_path_buf()),
             });
         }
     }
@@ -430,31 +436,7 @@ fn read_native_manifest(path: &Path) -> io::Result<NativePluginManifest> {
         .map_err(|error| invalid_data(format!("invalid {}: {error}", path.display())))
 }
 
-fn safe_plugin_file(installed: &Path, relative: &str) -> io::Result<PathBuf> {
-    let relative = Path::new(relative.strip_prefix("./").unwrap_or(relative));
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err(invalid_data(
-            "plugin adapter path must stay inside the plugin",
-        ));
-    }
-    let path = installed.join(relative);
-    let metadata = fs::symlink_metadata(&path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(invalid_data(format!(
-            "{} must be a regular file",
-            path.display()
-        )));
-    }
-    Ok(path)
-}
-
-/// A marketplace `source` is a directory inside the installed plugin. Walk every
-/// component so a symlink in the middle cannot escape the plugin tree.
-fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
+fn plugin_relative(relative: &str) -> io::Result<PathBuf> {
     let relative = Path::new(relative.strip_prefix("./").unwrap_or(relative));
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
@@ -463,9 +445,47 @@ fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
             .any(|part| !matches!(part, Component::Normal(_)))
     {
         return Err(invalid_data(
-            "plugin marketplace source must stay inside the plugin",
+            "plugin adapter path must stay inside the plugin",
         ));
     }
+    Ok(relative.to_path_buf())
+}
+
+/// A regular file inside the plugin. Every component is walked: a symlinked
+/// parent can escape the plugin just as easily as a symlinked final file.
+fn safe_plugin_file(installed: &Path, relative: &str) -> io::Result<PathBuf> {
+    let relative = plugin_relative(relative)?;
+    let mut path = installed.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(part) = components.next() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid_data(format!(
+                "{} must not be a symbolic link",
+                path.display()
+            )));
+        }
+        if components.peek().is_some() && !metadata.is_dir() {
+            return Err(invalid_data(format!(
+                "{} must be a directory inside the plugin",
+                path.display()
+            )));
+        }
+        if components.peek().is_none() && !metadata.is_file() {
+            return Err(invalid_data(format!(
+                "{} must be a regular file",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
+}
+
+/// A marketplace `source` is a directory inside the installed plugin. Walk every
+/// component so a symlink in the middle cannot escape the plugin tree.
+fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
+    let relative = plugin_relative(relative)?;
     let mut path = installed.to_path_buf();
     for part in relative.components() {
         path.push(part);
@@ -488,6 +508,7 @@ fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf
     if !manifest_path.try_exists()? {
         return Ok(None);
     }
+    let manifest_path = safe_plugin_file(installed, ".claude-plugin/marketplace.json")?;
     let manifest: MarketplaceManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
         .map_err(|error| invalid_data(format!("invalid {}: {error}", manifest_path.display())))?;
     let mut sources = manifest
@@ -878,7 +899,8 @@ fn prepare_hook_disable(root: &Path, name: &str, hooks: &AdapterHooks) -> io::Re
             generated,
         });
     };
-    let plugin_root = root.join(INSTALLS_DIRECTORY).join(name);
+    let install_root = root.join(INSTALLS_DIRECTORY).join(name);
+    let plugin_root = hooks.plugin_root.as_deref().unwrap_or(&install_root);
     let plugin_data = root.join(".crowded/plugin-data").join(name);
     let root_text = plugin_root.to_string_lossy().into_owned();
     let data_text = plugin_data.to_string_lossy().into_owned();
@@ -1325,6 +1347,8 @@ mod tests {
     fn bundled_opencode_plugin_is_linked() {
         let root = fixture_root();
         let installed = v2_fixture(&root, "example");
+        #[cfg(not(windows))]
+        let _ = &installed;
 
         let plan = adapter_plan(&root, "example").unwrap();
         let link = plan
@@ -1365,6 +1389,39 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_hooks_directory_is_refused_before_writing() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        let hooks = installed.join("plugins/claude-code/hooks");
+        let outside = root.join("outside-hooks");
+        fs::create_dir_all(&outside).unwrap();
+        fs::rename(&hooks, &outside).unwrap();
+        symlink(&outside, &hooks).unwrap();
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_opencode_directory_is_refused_before_writing() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        let opencode = installed.join("plugins/claude-code/opencode");
+        let outside = root.join("outside-opencode");
+        fs::create_dir_all(&outside).unwrap();
+        fs::rename(&opencode, &outside).unwrap();
+        symlink(&outside, &opencode).unwrap();
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".opencode/plugins/example.js").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_opencode_bundle_is_not_linked() {
         let root = fixture_root();
@@ -1376,6 +1433,58 @@ mod tests {
 
         assert!(adapter_plan(&root, "example").is_err());
         assert!(!root.join(".opencode/plugins/example.js").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disable_keeps_a_user_command_beside_a_nested_managed_hook() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+        enable_adapters(&root, "example").unwrap();
+        let path = root.join(".claude/settings.local.json");
+        let mut document: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        // Put the user command INSIDE the managed handler: an exact-match
+        // removal cannot see it, so ownership reconstruction must do the work.
+        document["hooks"]["SessionStart"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "command", "command": "echo user-only"}));
+        fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+
+        disable_adapters(&root, "example").unwrap();
+
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("user-only"), "{after}");
+        assert!(!after.contains("--agent claude-code"), "{after}");
+        assert!(!after.contains("hook.mjs"), "{after}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disable_refuses_an_ambiguous_duplicate_nested_managed_hook() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+        enable_adapters(&root, "example").unwrap();
+        let path = root.join(".claude/settings.local.json");
+        let mut document: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let handlers = document["hooks"]["SessionStart"].as_array_mut().unwrap();
+        // Neither copy is byte-identical to the recorded entry, but both carry
+        // the managed prefix and script, so ownership fallback sees two owners.
+        let mut mixed = handlers[0].clone();
+        mixed["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "command", "command": "echo user"}));
+        handlers[0] = mixed.clone();
+        handlers.push(mixed);
+        let mutated = serde_json::to_string_pretty(&document).unwrap();
+        fs::write(&path, format!("{mutated}\n")).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert!(disable_adapters(&root, "example").is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1531,6 +1640,7 @@ mod tests {
                 .map(|(event, entry)| ((*event).to_owned(), vec![entry.clone()]))
                 .collect(),
             created: false,
+            plugin_root: None,
         }
     }
 
