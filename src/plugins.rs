@@ -1940,6 +1940,7 @@ mod tests {
             &source.join("plugins/claude-code/hooks/claude-code.json"),
             r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node \"${CLAUDE_PLUGIN_ROOT}/hook.mjs\" --agent claude-code"}]}]}}"#,
         );
+        write_fixture(&source.join("plugins/claude-code/hook.mjs"), "");
         git(&source, &["add", "."]);
         git(&source, &["commit", "--quiet", "-m", "v2 fixture"]);
 

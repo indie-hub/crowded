@@ -35,11 +35,17 @@ struct MarketplaceManifest {
     plugins: Vec<MarketplaceEntry>,
 }
 
+/// Claude spells `source` as a path string; Codex uses an object such as
+/// `{"source": "local", "path": "./plugins/x"}`. Only the matching entry's
+/// source is interpreted, so another plugin's shape cannot break planning.
 #[derive(Deserialize)]
 struct MarketplaceEntry {
     name: String,
-    source: String,
+    source: Value,
 }
+
+const CLAUDE_MARKETPLACE: &str = ".claude-plugin/marketplace.json";
+const CODEX_MARKETPLACE: &str = ".agents/plugins/marketplace.json";
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct AdapterState {
@@ -334,38 +340,48 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
             None,
         ),
     ] {
-        if !installed.join(manifest_path).try_exists()? {
-            continue;
-        }
-        let manifest_path = safe_plugin_file(&installed, manifest_path)?;
-        let manifest = read_native_manifest(&manifest_path)?;
-        if manifest.name != name {
-            return Err(invalid_data(format!(
-                "{} belongs to plugin `{}`",
-                manifest_path.display(),
-                manifest.name
-            )));
-        }
-        // v2 keeps a hookless "bundle" manifest at the root and points to the
-        // real Claude plugin from its marketplace. The root is used only when
-        // there is no marketplace file, so the Gemini hooks/hooks.json fallback
-        // can never be installed as Claude hooks.
-        let claude_root =
-            if target == Path::new(".claude/settings.local.json") && manifest.hooks.is_none() {
-                claude_plugin_root(&installed, name)?
-            } else {
-                None
-            };
-        let plugin_root = claude_root.as_deref().unwrap_or(&installed);
-        if claude_root.is_some() {
-            claude_source = claude_root
+        let is_codex = target == Path::new(".codex/hooks.json");
+        let root_manifest = if installed.join(manifest_path).try_exists()? {
+            let path = safe_plugin_file(&installed, manifest_path)?;
+            let manifest = read_native_manifest(&path)?;
+            if manifest.name != name {
+                return Err(invalid_data(format!(
+                    "{} belongs to plugin `{}`",
+                    path.display(),
+                    manifest.name
+                )));
+            }
+            Some(manifest)
+        } else {
+            None
+        };
+        // v2 keeps stale manifests at the repo root and points to the real
+        // plugin from a marketplace. Claude's root bundle is hookless, so its
+        // marketplace is followed only then, and the Gemini hooks/hooks.json
+        // fallback can never be installed as Claude hooks. Codex's root
+        // manifest still declares hooks for scripts v2 no longer ships, so the
+        // Codex marketplace wins whenever it exists. Without a marketplace the
+        // root layout stays in use.
+        let selected_root = if is_codex {
+            marketplace_plugin_root(&installed, name, CODEX_MARKETPLACE)?
+        } else if root_manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.hooks.is_none())
+        {
+            marketplace_plugin_root(&installed, name, CLAUDE_MARKETPLACE)?
+        } else {
+            None
+        };
+        let plugin_root = selected_root.as_deref().unwrap_or(&installed);
+        if selected_root.is_some() && !is_codex {
+            claude_source = selected_root
                 .as_deref()
                 .and_then(|path| path.strip_prefix(&installed).ok())
                 .map(Path::to_path_buf);
         }
-        let manifest = match &claude_root {
-            Some(selected_root) => {
-                let selected_path = safe_plugin_file(selected_root, ".claude-plugin/plugin.json")?;
+        let manifest = match (&selected_root, root_manifest) {
+            (Some(selected_root), _) => {
+                let selected_path = safe_plugin_file(selected_root, manifest_path)?;
                 let selected = read_native_manifest(&selected_path)?;
                 if selected.name != name {
                     return Err(invalid_data(format!(
@@ -382,7 +398,8 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
                 }
                 selected
             }
-            None => manifest,
+            (None, Some(manifest)) => manifest,
+            (None, None) => continue,
         };
         let hook_paths: Vec<&str> = match &manifest.hooks {
             Some(NativeHooks::Single(path)) => vec![path],
@@ -397,13 +414,7 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
             }
             let hook_path = safe_plugin_file(plugin_root, hook_path)?;
             found = true;
-            for (event, handlers) in adapted_hooks(
-                root,
-                name,
-                &hook_path,
-                plugin_root,
-                target == Path::new(".codex/hooks.json"),
-            )? {
+            for (event, handlers) in adapted_hooks(root, name, &hook_path, plugin_root, is_codex)? {
                 entries
                     .entry(event)
                     .or_insert_with(Vec::new)
@@ -500,22 +511,26 @@ fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The Claude plugin root declared by `.claude-plugin/marketplace.json`. A missing
-/// marketplace means "keep the old root layout"; a present one must name exactly
-/// one matching plugin with a contained source, or planning fails loudly.
-fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf>> {
-    let manifest_path = installed.join(".claude-plugin/marketplace.json");
-    if !manifest_path.try_exists()? {
+/// The plugin root a vendor marketplace (`.claude-plugin/marketplace.json` or
+/// `.agents/plugins/marketplace.json`) declares. A missing marketplace means
+/// "keep the old root layout"; a present one must name exactly one matching
+/// plugin with a contained local source, or planning fails loudly.
+fn marketplace_plugin_root(
+    installed: &Path,
+    name: &str,
+    marketplace: &str,
+) -> io::Result<Option<PathBuf>> {
+    if !installed.join(marketplace).try_exists()? {
         return Ok(None);
     }
-    let manifest_path = safe_plugin_file(installed, ".claude-plugin/marketplace.json")?;
+    let manifest_path = safe_plugin_file(installed, marketplace)?;
     let manifest: MarketplaceManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
         .map_err(|error| invalid_data(format!("invalid {}: {error}", manifest_path.display())))?;
     let mut sources = manifest
         .plugins
         .iter()
         .filter(|entry| entry.name == name)
-        .map(|entry| entry.source.as_str());
+        .map(|entry| &entry.source);
     let source = sources
         .next()
         .ok_or_else(|| invalid_data(format!("{name} has no matching marketplace entry")))?;
@@ -524,7 +539,21 @@ fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf
             "{name} has several matching marketplace entries"
         )));
     }
-    safe_plugin_dir(installed, source).map(Some)
+    let local = source
+        .get("source")
+        .is_none_or(|kind| kind.as_str() == Some("local"));
+    let path = match source {
+        Value::String(path) => Some(path.as_str()),
+        Value::Object(_) if local => source.get("path").and_then(Value::as_str),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid_data(format!(
+            "{}: {name} needs a local source path",
+            manifest_path.display()
+        ))
+    })?;
+    safe_plugin_dir(installed, path).map(Some)
 }
 
 /// Events from another vendor's hook schema. Claude and Codex never emit these,
@@ -622,10 +651,55 @@ fn adapted_hooks(
                         hook_path.display()
                     )));
                 }
+                if let Some(script) = missing_plugin_script(command, plugin_root)? {
+                    return Err(invalid_data(format!(
+                        "{}: `{event}` runs {}, which the plugin does not ship",
+                        hook_path.display(),
+                        script.display()
+                    )));
+                }
             }
         }
     }
     Ok(adapted)
+}
+
+/// A path inside the plugin root that an adapted command runs but the plugin
+/// does not ship. Such a hook would fail on every event, so it is never written.
+/// The env prefix names the root itself, which always exists.
+fn missing_plugin_script(command: &str, plugin_root: &Path) -> io::Result<Option<PathBuf>> {
+    let root = plugin_root.to_string_lossy();
+    let mut rest = command;
+    while let Some(start) = rest.find(root.as_ref()) {
+        let quote = rest[..start]
+            .chars()
+            .next_back()
+            .filter(|character| matches!(character, '"' | '\''));
+        let tail = &rest[start + root.len()..];
+        let end = tail
+            .find(|character: char| match quote {
+                Some(quote) => character == quote,
+                None => {
+                    character.is_whitespace() || matches!(character, '"' | '\'' | ';' | '&' | '|')
+                }
+            })
+            .unwrap_or(tail.len());
+        let reference = &tail[..end];
+        rest = &tail[end..];
+        // `<root>-other` is a different directory, not a path inside the root.
+        let Some(relative) = reference.strip_prefix(['/', '\\']) else {
+            continue;
+        };
+        let relative = relative.trim_start_matches(['/', '\\']);
+        if relative.is_empty() {
+            continue;
+        }
+        let script = plugin_root.join(relative);
+        if !script.try_exists()? {
+            return Ok(Some(script));
+        }
+    }
+    Ok(None)
 }
 
 fn hook_commands(entries: &BTreeMap<String, Vec<Value>>) -> Vec<&str> {
@@ -1227,14 +1301,39 @@ mod tests {
                 "command": "node \"${CLAUDE_PLUGIN_ROOT}/hook.mjs\" --agent claude-code"
             }]}]}}),
         );
+        fs::write(claude.join("hook.mjs"), "").unwrap();
+        // The root Codex manifest is stale in v2: its scripts are not shipped.
         write_json(
             &installed.join(".codex-plugin/plugin.json"),
             &serde_json::json!({
-                "name": name, "version": "2.2.4", "hooks": "./hooks.json"
+                "name": name, "version": "2.2.4", "hooks": "./.codex-plugin/hooks.json"
             }),
         );
         write_json(
             &installed.join(".codex-plugin/hooks.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "node \"${PLUGIN_ROOT}/hooks/codex/sessionstart.mjs\""
+            }]}]}}),
+        );
+        write_json(
+            &installed.join(".agents/plugins/marketplace.json"),
+            &serde_json::json!({
+                "name": name,
+                "plugins": [{
+                    "name": name,
+                    "source": {"source": "local", "path": "./plugins/claude-code"}
+                }]
+            }),
+        );
+        write_json(
+            &claude.join(".codex-plugin/plugin.json"),
+            &serde_json::json!({
+                "name": name, "version": "2.2.4", "hooks": "./.codex-plugin/hooks.json"
+            }),
+        );
+        write_json(
+            &claude.join(".codex-plugin/hooks.json"),
             &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
                 "type": "command",
                 "command": "node \"${PLUGIN_ROOT}/hook.mjs\" --agent codex"
@@ -1328,6 +1427,129 @@ mod tests {
 
         assert!(adapter_plan(&root, "example").is_err());
         assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_follows_its_marketplace_to_the_plugin_root() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let codex = plan
+            .hooks
+            .iter()
+            .find(|hooks| hooks.path == Path::new(".codex/hooks.json"))
+            .unwrap();
+        let selected = installed.join("plugins").join("claude-code");
+        assert_eq!(codex.plugin_root.as_deref(), Some(selected.as_path()));
+        let commands = hook_commands(&codex.entries).join(" ").replace('\\', "/");
+        assert!(
+            commands.contains(&format!(
+                "{}/plugins/claude-code/hook.mjs\" --agent codex",
+                installed.display().to_string().replace('\\', "/")
+            )),
+            "{commands}"
+        );
+        assert!(!commands.contains("hooks/codex"), "{commands}");
+
+        enable_adapters(&root, "example").unwrap();
+        let written = fs::read_to_string(root.join(".codex/hooks.json")).unwrap();
+        assert!(!written.contains("hooks/codex"), "{written}");
+        assert!(written.contains("hook.mjs"), "{written}");
+        // Disable rebuilds ownership from the recorded marketplace root.
+        disable_adapters(&root, "example").unwrap();
+        assert!(!root.join(".codex/hooks.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_and_escaping_codex_marketplace_sources_are_refused() {
+        let sources = [
+            serde_json::json!([{"name": "example", "source": {"source": "local", "path": "../outside"}}]),
+            serde_json::json!([{"name": "example", "source": {"source": "local", "path": "/tmp"}}]),
+            serde_json::json!([{"name": "example", "source": {"source": "url", "url": "https://example.invalid"}}]),
+            serde_json::json!([
+                {"name": "example", "source": {"source": "local", "path": "./plugins/claude-code"}},
+                {"name": "example", "source": {"source": "local", "path": "./plugins/claude-code"}}
+            ]),
+        ];
+        for plugins in sources {
+            let root = fixture_root();
+            let installed = v2_fixture(&root, "example");
+            write_json(
+                &installed.join(".agents/plugins/marketplace.json"),
+                &serde_json::json!({"name": "example", "plugins": plugins}),
+            );
+
+            assert!(adapter_plan(&root, "example").is_err(), "{plugins}");
+            assert!(enable_adapters(&root, "example").is_err(), "{plugins}");
+            assert!(!root.join(".codex/hooks.json").exists());
+            assert!(!root.join(".claude/settings.local.json").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_codex_marketplace_source_is_refused() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        symlink(
+            installed.join("plugins/claude-code"),
+            installed.join("linked"),
+        )
+        .unwrap();
+        write_json(
+            &installed.join(".agents/plugins/marketplace.json"),
+            &serde_json::json!({
+                "name": "example",
+                "plugins": [{"name": "example", "source": {"source": "local", "path": "./linked"}}]
+            }),
+        );
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(enable_adapters(&root, "example").is_err());
+        assert!(!root.join(".codex/hooks.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hook_whose_script_is_missing_is_refused_before_writing() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        // Without the Codex marketplace the stale root manifest is used, and
+        // its hooks/codex/*.mjs scripts are not shipped.
+        fs::remove_file(installed.join(".agents/plugins/marketplace.json")).unwrap();
+
+        let error = adapter_plan(&root, "example").err().unwrap();
+        assert!(error.to_string().contains("does not ship"), "{error}");
+        assert!(enable_adapters(&root, "example").is_err());
+        assert!(!root.join(".codex/hooks.json").exists());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        assert!(!root.join(".opencode").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_plugin_script_ignores_the_root_itself_and_siblings() {
+        let root = fixture_root();
+        let plugin = root.join("plugin");
+        fs::create_dir_all(plugin.join("scripts dir")).unwrap();
+        fs::write(plugin.join("scripts dir/run.mjs"), "").unwrap();
+        let plugin_text = plugin.display().to_string();
+        let data = root.join("data");
+        let prefix = command_env_prefix(&plugin_text, &data.to_string_lossy());
+
+        let shipped = format!("{prefix}node \"{plugin_text}/scripts dir/run.mjs\"");
+        assert!(missing_plugin_script(&shipped, &plugin).unwrap().is_none());
+        let sibling = format!("{prefix}node {plugin_text}-other/run.mjs");
+        assert!(missing_plugin_script(&sibling, &plugin).unwrap().is_none());
+        let missing = format!("{prefix}node {plugin_text}/gone.mjs --flag");
+        assert_eq!(
+            missing_plugin_script(&missing, &plugin).unwrap(),
+            Some(plugin.join("gone.mjs"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
