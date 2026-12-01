@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -99,7 +99,10 @@ impl Doorbell {
 
     /// Test-only: blocks for the next event instead of polling with sleeps.
     #[cfg(test)]
-    pub(crate) fn recv_event(&self, wait: Duration) -> Result<DoorbellEvent, RecvTimeoutError> {
+    pub(crate) fn recv_event(
+        &self,
+        wait: Duration,
+    ) -> Result<DoorbellEvent, std::sync::mpsc::RecvTimeoutError> {
         self.events.recv_timeout(wait)
     }
 }

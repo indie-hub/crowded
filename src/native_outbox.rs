@@ -4054,7 +4054,8 @@ fn take_discard_failure(path: &Path) -> bool {
     false
 }
 
-/// Test-only: makes the next discard write for this outbox fail.
+/// Test-only: makes the next save for this outbox fail before its rename,
+/// inside the save path, after the caller built its candidate state.
 #[cfg(test)]
 pub(crate) fn fail_discard_at(path: &Path) {
     let mut guard = DISCARD_FAILURE
@@ -4544,6 +4545,12 @@ impl Outbox {
     }
 
     fn save(&self, state: &State) -> io::Result<Option<io::Error>> {
+        // Test-only: fails the save before the rename, after the candidate
+        // state exists, so a discard test proves memory and disk survive.
+        #[cfg(test)]
+        if take_discard_failure(&self.path) {
+            return Err(io::Error::other("the discard could not be written"));
+        }
         let parent = self.path.parent().unwrap();
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&mut temp, state).map_err(io::Error::other)?;
@@ -5172,10 +5179,6 @@ impl Outbox {
         }
         #[cfg(all(test, unix))]
         wait_if_discard_paused(&self.path);
-        #[cfg(test)]
-        if take_discard_failure(&self.path) {
-            return Err(io::Error::other("the discard could not be written"));
-        }
         let item = next
             .messages
             .iter_mut()
