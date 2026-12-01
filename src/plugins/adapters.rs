@@ -1236,10 +1236,13 @@ mod tests {
             .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
             .unwrap();
         let commands = hook_commands(&claude.entries).join(" ");
+        // adapt_hook_commands writes the platform's native separators; the
+        // existing hook tests normalise the same way before comparing paths.
+        let normalized = commands.replace('\\', "/");
         assert!(
-            commands.contains(&format!(
+            normalized.contains(&format!(
                 "{}/plugins/claude-code/hook.mjs",
-                installed.display()
+                installed.display().to_string().replace('\\', "/")
             )),
             "{commands}"
         );
@@ -1321,7 +1324,7 @@ mod tests {
     #[test]
     fn bundled_opencode_plugin_is_linked() {
         let root = fixture_root();
-        v2_fixture(&root, "example");
+        let installed = v2_fixture(&root, "example");
 
         let plan = adapter_plan(&root, "example").unwrap();
         let link = plan
@@ -1329,6 +1332,19 @@ mod tests {
             .iter()
             .find(|link| link.path == Path::new(".opencode/plugins/example.js"))
             .unwrap();
+        // Windows link targets are absolute (a relative target traversing up
+        // fails when followed); Unix keeps the relative form. This mirrors
+        // collect_adapter_links, which the bundled link reuses.
+        #[cfg(windows)]
+        assert_eq!(
+            link.target,
+            installed
+                .join("plugins")
+                .join("claude-code")
+                .join("opencode")
+                .join("plugin.js")
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             link.target,
             PathBuf::from("../../")
