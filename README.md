@@ -514,8 +514,8 @@ inspect or discard it:
 ```
 
 The list is a snapshot as of the router's last outbox reply: normally about
-100 ms old, but a slow outbox pass can make it older. It never includes the
-message text.
+100 ms old, but a slow outbox pass can make it older. There is no hard bound.
+It never includes the message text.
 
 Rooms that set `allow_control = true` can be restarted with a fresh or resumed
 context, model, or effort:

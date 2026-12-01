@@ -770,12 +770,26 @@ pub(crate) fn roster_command() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 const HELD_USAGE: &str = "usage: crowded held [ROOM]";
+const HELD_HELP: &str = "\
+usage: crowded held [ROOM]
+
+List native mail that is held or uncertain, with its room, id, status, hold
+reason, age and hash. The message text is never included. ROOM limits the
+list to that room number.
+
+The list is a snapshot as of the router's last outbox reply; normally about
+100 ms old, but a slow outbox pass can make it older. There is no hard bound.
+";
 
 pub(crate) fn held_command() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(2);
-    let room = match (args.next(), args.next()) {
-        (None, None) => None,
-        (Some(room), None) => {
+    let args: Vec<String> = env::args().skip(2).collect();
+    let room = match args.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => {
+            print!("{HELD_HELP}");
+            return Ok(());
+        }
+        [] => None,
+        [room] => {
             let room: usize = room.parse().map_err(|_| HELD_USAGE)?;
             if room == 0 {
                 return Err(HELD_USAGE.into());

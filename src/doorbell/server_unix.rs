@@ -89,6 +89,13 @@ impl Doorbell {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Test-only: the capability token for one room, so an in-process client
+    /// can exercise the real server without an environment variable.
+    #[cfg(test)]
+    pub(crate) fn token(&self, room: usize) -> &str {
+        &self.tokens[room]
+    }
 }
 
 impl Drop for Doorbell {

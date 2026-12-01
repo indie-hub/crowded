@@ -14,7 +14,7 @@ pub(super) fn send_request(request: &WireRequest) -> Result<WireResponse, Exchan
     send_to(Path::new(&path), request)
 }
 
-fn send_to(path: &Path, request: &WireRequest) -> Result<WireResponse, ExchangeError> {
+pub(super) fn send_to(path: &Path, request: &WireRequest) -> Result<WireResponse, ExchangeError> {
     let mut stream = UnixStream::connect(path)?;
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;

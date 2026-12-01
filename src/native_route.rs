@@ -1532,6 +1532,13 @@ impl NativeRouter {
             .join(", ")
     }
 
+    /// Test-only: the cached rows, so an end-to-end test can seed and check
+    /// the snapshot the list is served from.
+    #[cfg(test)]
+    pub(crate) fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
     /// The held and uncertain mail, ready for `crowded held`: actionable rows
     /// first, then oldest, within the row and byte bounds. Reads the cached
     /// snapshot only; it never sends an outbox command or writes anything.
@@ -1568,27 +1575,29 @@ impl NativeRouter {
         matching.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.id.cmp(&b.2.id)));
         let total = matching.len();
         let mut rows = Vec::new();
-        let mut used = 0usize;
         for (_, _, row) in matching {
-            let size = serde_json::to_vec(&row)
-                .map_err(|error| format!("held mail could not be serialized: {error}"))?
-                .len()
-                + 1;
-            if rows.is_empty() {
-                // A legacy row saved before the inbox body limit could be
-                // larger than the frame; refuse rather than send a broken list.
-                if size > HELD_REPLY_BUDGET {
-                    return Err("held mail reply would exceed the doorbell frame".to_owned());
-                }
-                used = size;
-                rows.push(row);
-                continue;
-            }
-            if rows.len() >= MAX_HELD_ROWS || used + size > HELD_REPLY_BUDGET {
+            if rows.len() >= MAX_HELD_ROWS {
                 break;
             }
-            used += size;
             rows.push(row);
+            let reply = HeldReply {
+                rows: rows.clone(),
+                total,
+                truncated: total > rows.len(),
+            };
+            let size = serde_json::to_vec(&reply)
+                .map_err(|error| format!("held mail could not be serialized: {error}"))?
+                .len();
+            if size > HELD_REPLY_BUDGET {
+                if rows.len() == 1 {
+                    // A legacy row saved before the inbox body limit could be
+                    // larger than the frame; refuse rather than send a broken
+                    // list.
+                    return Err("held mail reply would exceed the doorbell frame".to_owned());
+                }
+                rows.pop();
+                break;
+            }
         }
         Ok(HeldReply {
             truncated: total > rows.len(),
@@ -4717,11 +4726,8 @@ mod tests {
         let reply = router.held_mail(10_000, None).unwrap();
         assert!(reply.rows.len() < 100, "{}", reply.rows.len());
         assert!(reply.truncated);
-        let used: usize = reply
-            .rows
-            .iter()
-            .map(|row| serde_json::to_vec(row).unwrap().len() + 1)
-            .sum();
+        // The WHOLE reply, not only its rows, stays inside the budget.
+        let used = serde_json::to_vec(&reply).unwrap().len();
         assert!(used <= HELD_REPLY_BUDGET, "{used}");
 
         // A single legacy row larger than the budget is an explicit error,
@@ -4735,6 +4741,49 @@ mod tests {
             },
         )];
         assert!(router.held_mail(10_000, None).is_err());
+    }
+
+    /// The budget applies to the serialized `HeldReply` at its exact edge:
+    /// the largest single row whose whole reply fits is accepted, one byte
+    /// more is refused. A rows-only accounting would let the envelope push
+    /// the reply past the budget.
+    #[test]
+    fn held_mail_bounds_the_whole_reply_at_its_edge() {
+        use crate::native_session::PENDING_HOLD;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut router = NativeRouter::start(state_path(root.path()), Vec::new()).unwrap();
+        let with_reason = |router: &mut NativeRouter, len: usize| {
+            let reason = format!("{PENDING_HOLD}{}", "x".repeat(len));
+            router.messages = vec![held_message(
+                "edge",
+                "1",
+                1,
+                Status::Queued { hold: Some(reason) },
+            )];
+            router.held_mail(10_000, None)
+        };
+
+        // The reply grows by one byte per reason byte, so binary search the
+        // largest length the whole reply can carry.
+        let (mut low, mut high) = (0usize, HELD_REPLY_BUDGET);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if with_reason(&mut router, mid).is_ok() {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let largest = low - 1;
+        let reply = with_reason(&mut router, largest).unwrap();
+        let size = serde_json::to_vec(&reply).unwrap().len();
+        assert!(size <= HELD_REPLY_BUDGET, "{size}");
+        assert!(
+            size + 1 >= HELD_REPLY_BUDGET,
+            "the edge was not reached: {size}"
+        );
+        assert!(with_reason(&mut router, largest + 1).is_err());
     }
 
     /// A poisoned routing lock means no room ever received the mail, so it

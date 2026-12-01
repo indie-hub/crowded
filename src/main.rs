@@ -45,6 +45,10 @@ Subcommands:
   mcp        Manage shared MCP servers
   plugin     Manage plugins
   toolbox    Toolbox utilities
+
+The held list is a snapshot as of the router's last outbox reply; normally
+about 100 ms old, but a slow outbox pass can make it older. There is no hard
+bound. Run `crowded held --help` for details.
 ";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -166,3 +166,14 @@ fn held_prints_the_rows_the_doorbell_returns() {
     assert_eq!(printed["held"]["rows"][0]["hash"], "a".repeat(64));
     assert_eq!(printed["held"]["truncated"], false);
 }
+
+#[test]
+fn held_help_prints_the_freshness_wording_without_a_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.sock");
+    let (code, stdout, stderr) = run_full(&["held", "--help"], &missing);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.starts_with("usage: crowded held"), "{stdout}");
+    assert!(stdout.contains("no hard bound"), "{stdout}");
+    assert!(stdout.contains("last outbox reply"), "{stdout}");
+}

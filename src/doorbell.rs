@@ -30,3 +30,31 @@ pub(crate) use protocol::{
 #[cfg(test)]
 pub(crate) use protocol::{DoorbellControl, DoorbellRoster};
 pub(crate) use server::Doorbell;
+
+/// Test-only: one real `held` request through the real Unix client transport,
+/// for an in-process end-to-end test that owns the socket path.
+#[cfg(all(test, unix))]
+pub(crate) fn test_held(
+    path: &std::path::Path,
+    token: &str,
+    room: usize,
+) -> Result<HeldReply, String> {
+    let response = client_unix::send_to(
+        path,
+        &protocol::WireRequest::Held(protocol::HeldRequest {
+            token: token.to_owned(),
+            id: "held-end-to-end".to_owned(),
+            room: Some(room),
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    if response.ok {
+        response
+            .held
+            .ok_or_else(|| "listed without a held reply".to_owned())
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "held request rejected".to_owned()))
+    }
+}

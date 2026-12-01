@@ -279,6 +279,21 @@ pub(crate) fn report_test_opencode_room(
     Option<NativeRouter>,
     crate::native_launch::tests::FakeRoom,
 ) {
+    report_test_opencode_room_at(root, cwd, session, "1.1")
+}
+
+/// The same room, with a chosen destination name: production rooms are
+/// numeric, so an end-to-end doorbell test uses "1".
+pub(crate) fn report_test_opencode_room_at(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    session: &str,
+    room: &str,
+) -> (
+    Vec<Pane>,
+    Option<NativeRouter>,
+    crate::native_launch::tests::FakeRoom,
+) {
     use crate::native_launch::{self, tests::fake_room};
     let program = report_test_stub(root, "opencode", &root.join("calls"));
     // The fake is named for the session the tests rebind onto: its
@@ -294,7 +309,7 @@ pub(crate) fn report_test_opencode_room(
     let native = native_launch::start(native_launch::NativeLaunch::direct(
         fake.program.as_os_str(),
         cwd,
-        "1.1".to_owned(),
+        room.to_owned(),
         1,
         &[],
     ))
@@ -6523,4 +6538,142 @@ fn roster_cost_comes_from_the_pulse_cache() {
     rig.doorbell.events.push_back(DoorbellEvent::Roster(roster));
     rig.dispatch_with_costs(&[None]);
     assert_eq!(answers.rooms()[0].cost, "unknown");
+}
+
+/// End to end with no fake in the path except delivery: the CLI's own client
+/// transport asks the real Unix doorbell, the real app dispatch answers, and
+/// the row comes from the real router snapshot that a real outbox filled.
+#[cfg(all(test, unix))]
+#[test]
+fn the_held_verb_serves_the_real_router_snapshot_end_to_end() {
+    let _state = crate::pane::session_state::StateRootGuard::isolated();
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (mut panes, mut router, _fake) =
+        report_test_opencode_room_at(root.path(), cwd.path(), "ses_e2e", "1");
+    let mut mailroom = Mailroom::new(50);
+    router.as_mut().unwrap().mark_pending(0).unwrap();
+    send_native_mail(
+        &mut panes,
+        router.as_mut(),
+        &mut mailroom,
+        "Sender",
+        0,
+        "held end to end",
+        None,
+    )
+    .unwrap();
+
+    let mut doorbell = crate::doorbell::Doorbell::start(1).unwrap();
+    let socket = doorbell.path().to_owned();
+    let token = doorbell.token(0).to_owned();
+
+    let now = Instant::now();
+    let mut doorbell_stopped = false;
+    let mut gates = vec![DeliveryGate::new(false)];
+    let mut last_output = vec![None];
+    let mut spawned_at = vec![now];
+    let mut pulses = vec![None];
+    let mut details = vec![RoomDetail::default()];
+    let mut pending = VecDeque::new();
+    let mut submits = VecDeque::new();
+    let mut fuse = DeliveryFuse::new(0);
+    let mut paused = false;
+    let mut notice = Notices::default();
+    let mut input_ready = vec![false];
+    let mut codex = vec![None];
+    let sizes = vec![PtySize {
+        rows: 6,
+        cols: 60,
+        pixel_width: 0,
+        pixel_height: 0,
+    }];
+    let environments = vec![pane::GuestEnvironment::new([])];
+
+    let (answered, answers) = std::sync::mpsc::channel();
+    let mut opened: Option<(String, String, usize)> = None;
+    let mut client = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reply = loop {
+        run_rooms_iteration(
+            &mut doorbell,
+            &mut doorbell_stopped,
+            None::<&mut Terminal<CrosstermBackend<io::Stdout>>>,
+            &mut panes,
+            &mut router,
+            &mut mailroom,
+            &mut gates,
+            &mut last_output,
+            &mut spawned_at,
+            &mut pulses,
+            &mut details,
+            &mut pending,
+            &mut submits,
+            &mut fuse,
+            &mut paused,
+            &mut notice,
+            &mut input_ready,
+            &mut codex,
+            &sizes,
+            &environments,
+            &[],
+            100,
+            1,
+            Instant::now(),
+        )
+        .unwrap();
+
+        if client.is_none()
+            && let Some(row) = router.as_ref().unwrap().messages().iter().find(|message| {
+                matches!(
+                    &message.status,
+                    crate::native_outbox::Status::Queued { hold: Some(reason) }
+                        if reason == crate::native_session::PENDING_HOLD
+                )
+            })
+        {
+            let room: usize = row.destination.parse().unwrap();
+            opened = Some((row.id.clone(), row.hash.clone(), room));
+            let sender = answered.clone();
+            let path = socket.clone();
+            let token = token.clone();
+            client = Some(std::thread::spawn(move || {
+                let _ = sender.send(crate::doorbell::test_held(&path, &token, room));
+            }));
+        }
+
+        if let Ok(answer) = answers.try_recv() {
+            break answer.expect("a listed held reply");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the doorbell never answered the held request"
+        );
+    };
+    client.unwrap().join().unwrap();
+
+    let (id, hash, room) = opened.expect("the snapshot never held the row");
+    assert_eq!(reply.rows.len(), 1);
+    assert_eq!(reply.rows[0].id, id);
+    assert_eq!(reply.rows[0].hash, hash);
+    assert_eq!(reply.rows[0].room, room);
+    assert_eq!(reply.rows[0].status, crate::doorbell::HeldStatus::Held);
+    assert_eq!(
+        reply.rows[0].reason.as_deref(),
+        Some(crate::native_session::PENDING_HOLD)
+    );
+    assert!(
+        matches!(
+            &router
+                .as_ref()
+                .unwrap()
+                .messages()
+                .iter()
+                .find(|message| message.id == id)
+                .unwrap()
+                .status,
+            crate::native_outbox::Status::Queued { hold: Some(_) }
+        ),
+        "listing must not change the held row"
+    );
 }
