@@ -39,7 +39,7 @@ pub(crate) struct Binding {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     struct Fake {
         calls: Arc<AtomicUsize>,
@@ -728,43 +728,53 @@ mod tests {
         AdapterResult::Dropped(CLAUDE_HOLD.to_owned())
     }
 
-    /// A send the adapter proves never left ends Failed and does not hold the
-    /// room: later mail is still delivered.
+    /// End to end through a real Claude inbox: an oversize message is refused
+    /// before the mod sees it, ends Failed through the outbox, and the room's
+    /// next message is delivered.
+    #[cfg(unix)]
     #[test]
-    fn a_never_sent_failure_frees_the_room_for_later_mail() {
+    fn an_oversize_claude_message_ends_failed_and_later_mail_delivers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outbox.json");
-        let mut outbox = Outbox::open(&path, 4, 4, 2).unwrap();
-        let b = binding("a", 1);
-        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let (inbox, mod_) = prepared_claude_inbox(dir.path());
+        let b = binding("1", 1);
+        let bindings = HashMap::from([("1".to_owned(), b.clone())]);
         let calls = Arc::new(AtomicUsize::new(0));
-        let first = outbox
-            .enqueue("s".into(), b.clone(), "too large".into())
-            .unwrap()
-            .id;
+        let adapter: Arc<dyn Adapter> = Arc::new(InboxAdapter {
+            inbox: Arc::clone(&inbox),
+            calls: Arc::clone(&calls),
+        });
+        let mut outbox = Outbox::open(&path, 4, 4, 1).unwrap();
+
+        let huge = "\"".repeat(40_000);
+        let oversized = outbox.enqueue("s".into(), b.clone(), huge).unwrap().id;
+        poll_mod(&mod_);
         outbox
-            .schedule(
-                &bindings,
-                false,
-                false,
-                &[],
-                fake(&calls, || AdapterResult::Failed(TOO_LARGE_HOLD.to_owned())),
-            )
+            .schedule(&bindings, false, false, &[], Arc::clone(&adapter))
             .unwrap();
         wait(&mut outbox, &bindings);
         assert_eq!(
-            status_of(&outbox, &first),
+            status_of(&outbox, &oversized),
             Status::Failed {
                 reason: TOO_LARGE_HOLD.to_owned()
             }
         );
+        assert!(
+            mod_.next_claim().is_none(),
+            "an oversize message was offered to the mod"
+        );
 
-        let second = outbox.enqueue("s".into(), b, "small".into()).unwrap().id;
+        let small = outbox.enqueue("s".into(), b, "small".into()).unwrap().id;
+        poll_mod(&mod_);
         outbox
-            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .schedule(&bindings, false, false, &[], Arc::clone(&adapter))
             .unwrap();
+        let claim = mod_.claim();
+        assert_eq!(claim.text, "small");
+        assert_eq!(mod_.receipt(&claim, "started", ""), 200);
         wait(&mut outbox, &bindings);
-        assert_eq!(status_of(&outbox, &second), Status::Accepted);
+        assert_eq!(status_of(&outbox, &small), Status::Accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     /// A message that may already have arrived is never resent, and it must
@@ -2530,6 +2540,35 @@ mod tests {
         }
     }
 
+    /// A Claude inbox prepared for room 1 with a registered fake mod, so a
+    /// test can drive the real adapter instead of a stub.
+    #[cfg(unix)]
+    fn prepared_claude_inbox(
+        dir: &Path,
+    ) -> (
+        Arc<crate::claude_inbox::ClaudeInbox>,
+        crate::claude_inbox::FakeMod,
+    ) {
+        use crate::claude_inbox::{ClaudeInbox, FakeMod, bootstrap_file};
+
+        let inbox = Arc::new(ClaudeInbox::start().unwrap());
+        inbox.prepare(dir, 1, 1).unwrap();
+        let raw = std::fs::read(bootstrap_file(dir, 1).unwrap()).unwrap();
+        let connection: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let mod_ = FakeMod::register(
+            connection["url"].as_str().unwrap(),
+            connection["token"].as_str().unwrap(),
+        );
+        (inbox, mod_)
+    }
+
+    /// Refreshes the fake mod's liveness right before a schedule, so a loaded
+    /// test runner cannot make the room look disconnected.
+    #[cfg(unix)]
+    fn poll_mod(mod_: &crate::claude_inbox::FakeMod) {
+        let _ = mod_.next_status();
+    }
+
     /// End to end through a real Claude inbox: a message the mod claimed and
     /// held with a reason that spells an internal hold is stored namespaced, is
     /// never offered again across passes and a reopen, and later mail to the
@@ -2927,7 +2966,9 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let mut outbox = Outbox::open(&path, 16, 16, 1).unwrap();
+        // Two in-flight slots: the retryable row and the new room's message
+        // must both be offered in the same pass.
+        let mut outbox = Outbox::open(&path, 16, 16, 2).unwrap();
         for (id, reason) in [
             ("too-large", TOO_LARGE_HOLD),
             ("mod", mod_refusal.as_str()),
@@ -2959,16 +3000,42 @@ mod tests {
         assert_eq!(status_of(&outbox, "unheld"), Status::Queued { hold: None });
         assert_eq!(outbox.state.counters.failed, 5);
 
-        // Nothing migrated is offered, even by a pass that would send.
-        let bindings = HashMap::from([("a".to_owned(), bound)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        // A pass that really sends never offers a migrated row: only the
+        // retryable hold and a new message on another room reach the adapter.
+        let other = binding("b", 1);
+        let bindings = HashMap::from([
+            ("a".to_owned(), bound.clone()),
+            ("b".to_owned(), other.clone()),
+        ]);
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn Adapter> = Arc::new(Recording {
+            ids: Arc::clone(&recorded),
+        });
+        let fresh = outbox.enqueue("s".into(), other, "new".into()).unwrap().id;
         outbox
-            .schedule(&bindings, true, false, &[], fake(&calls, accepted))
+            .schedule(&bindings, false, false, &[], Arc::clone(&adapter))
             .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !outbox.active.is_empty() {
+            outbox.collect(&bindings).unwrap();
+            assert!(Instant::now() < deadline, "sends did not settle");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let sent = recorded.lock().unwrap().clone();
+        assert!(
+            sent.contains(&fresh),
+            "the new message was not sent: {sent:?}"
+        );
+        for migrated in ["too-large", "mod", "mod-empty", "unconfirmed", "legacy"] {
+            assert!(
+                !sent.iter().any(|id| id == migrated),
+                "{migrated} was sent: {sent:?}"
+            );
+        }
 
-        // The paused pass also retired the stale row; compare with the counter
-        // after that pass, so only a second migration could change it.
+        // The sending pass also retired the stale row and delivered the
+        // retryable one; compare with the counter after it, so only a second
+        // migration could change it.
         let settled = outbox.state.counters.failed;
         drop(outbox);
         let reopened = Outbox::open(&path, 16, 16, 1).unwrap();
@@ -2979,26 +3046,22 @@ mod tests {
                 reason: mod_refusal
             }
         );
-        assert_eq!(
-            status_of(&reopened, "retryable"),
-            Status::Queued {
-                hold: Some(CLAUDE_HOLD.to_owned())
-            }
-        );
+        assert_eq!(status_of(&reopened, "retryable"), Status::Accepted);
     }
 
-    /// A legacy final hold and a new send the adapter proves never left both
-    /// end Failed, and stay so after a reopen.
+    /// A legacy final hold and a new oversize send through the real Claude
+    /// inbox both end Failed, and stay so after a reopen.
+    #[cfg(unix)]
     #[test]
-    fn a_legacy_final_hold_and_a_new_never_sent_send_both_end_failed() {
+    fn a_legacy_final_hold_and_a_new_oversize_send_both_end_failed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outbox.json");
-        let b = binding("a", 1);
+        let b = binding("1", 1);
         let row = |id: &str| {
             serde_json::json!({
                 "id": id,
                 "source": "s",
-                "destination": "a",
+                "destination": "1",
                 "binding": b,
                 "text": "old",
                 "hash": format!("{:x}", Sha256::digest(b"old")),
@@ -3011,27 +3074,29 @@ mod tests {
         };
         let old = serde_json::json!({
             "messages": [row("legacy")],
-            "sequences": {"a": 1},
+            "sequences": {"1": 1},
         });
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (inbox, mod_) = prepared_claude_inbox(dir.path());
 
         let mut outbox = Outbox::open(&path, 16, 16, 1).unwrap();
-        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let bindings = HashMap::from([("1".to_owned(), b.clone())]);
         let calls = Arc::new(AtomicUsize::new(0));
-        let fresh = outbox
-            .enqueue("s".into(), b, "too large".into())
-            .unwrap()
-            .id;
+        let adapter: Arc<dyn Adapter> = Arc::new(InboxAdapter {
+            inbox: Arc::clone(&inbox),
+            calls: Arc::clone(&calls),
+        });
+        let huge = "\"".repeat(40_000);
+        let fresh = outbox.enqueue("s".into(), b, huge).unwrap().id;
+        poll_mod(&mod_);
         outbox
-            .schedule(
-                &bindings,
-                false,
-                false,
-                &[],
-                fake(&calls, || AdapterResult::Failed(TOO_LARGE_HOLD.to_owned())),
-            )
+            .schedule(&bindings, false, false, &[], Arc::clone(&adapter))
             .unwrap();
         wait(&mut outbox, &bindings);
+        assert!(
+            mod_.next_claim().is_none(),
+            "the oversize message was claimed"
+        );
         for id in ["legacy", fresh.as_str()] {
             assert_eq!(
                 status_of(&outbox, id),
@@ -3046,12 +3111,15 @@ mod tests {
         drop(outbox);
         let reopened = Outbox::open(&path, 16, 16, 1).unwrap();
         assert_eq!(reopened.state.counters.failed, 2);
-        assert_eq!(
-            status_of(&reopened, &fresh),
-            Status::Failed {
-                reason: TOO_LARGE_HOLD.to_owned()
-            }
-        );
+        for id in ["legacy", fresh.as_str()] {
+            assert_eq!(
+                status_of(&reopened, id),
+                Status::Failed {
+                    reason: TOO_LARGE_HOLD.to_owned()
+                },
+                "{id}"
+            );
+        }
     }
 
     /// A relaunch makes old mail dead; it becomes a visible terminal row once,
