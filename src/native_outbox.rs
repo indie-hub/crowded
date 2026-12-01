@@ -4095,26 +4095,26 @@ pub(crate) fn fail_discard_dir_sync_at(path: &Path) {
 /// a real server reply timeout can be driven without sleeps.
 #[cfg(test)]
 static DISCARD_PAUSE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static DISCARD_ENTERED: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> =
     std::sync::Mutex::new(None);
 #[cfg(test)]
 static DISCARD_RESUME: std::sync::Condvar = std::sync::Condvar::new();
 
 /// Test-only: releases the pause when dropped, including on a panic.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct DiscardPause {
     _private: (),
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for DiscardPause {
     fn drop(&mut self) {
         resume_discard_at();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn wait_if_discard_paused(path: &Path) {
     let mut guard = DISCARD_PAUSE
         .lock()
@@ -4136,7 +4136,7 @@ fn wait_if_discard_paused(path: &Path) {
 
 /// Test-only: pauses the next discard write before its save and signals
 /// `entered` once the worker reaches the gate.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn pause_discard_at(
     path: &Path,
     entered: std::sync::mpsc::SyncSender<()>,
@@ -5170,7 +5170,7 @@ impl Outbox {
                 ));
             }
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         wait_if_discard_paused(&self.path);
         #[cfg(test)]
         if take_discard_failure(&self.path) {
