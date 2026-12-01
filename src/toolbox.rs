@@ -52,7 +52,8 @@ enum NativeTarget {
 
 enum Removal {
     AlreadyRestored,
-    RestoreSnapshot,
+    /// The recorded original to write back; `None` deletes the file.
+    RestoreSnapshot(Option<String>),
     RewriteJson(String),
     Delete,
 }
@@ -310,7 +311,11 @@ fn remove(root: &Path) -> io::Result<usize> {
     for file in &state.files {
         let current = read_optional(&file.path)?;
         if current.as_deref() == Some(&file.generated) {
-            removals.push(Removal::RestoreSnapshot);
+            removals.push(Removal::RestoreSnapshot(snapshot_contents(
+                &file.path,
+                file.original.as_deref(),
+                current.as_deref(),
+            )?));
         } else if current.as_deref() == file.original.as_deref() {
             // A failed sync may leave a target untouched; it is already restored.
             removals.push(Removal::AlreadyRestored);
@@ -341,14 +346,11 @@ fn remove(root: &Path) -> io::Result<usize> {
     for (file, removal) in state.files.iter().zip(removals) {
         match removal {
             Removal::AlreadyRestored => {}
-            Removal::RestoreSnapshot => {
-                if let Some(original) = &file.original {
-                    fs::write(&file.path, original)?;
-                } else {
-                    fs::remove_file(&file.path)?;
-                    remove_empty_codex_directory(&file.path)?;
-                    remove_empty_opencode_plugin_directory(&file.path)?;
-                }
+            Removal::RestoreSnapshot(Some(original)) => fs::write(&file.path, original)?,
+            Removal::RestoreSnapshot(None) => {
+                fs::remove_file(&file.path)?;
+                remove_empty_codex_directory(&file.path)?;
+                remove_empty_opencode_plugin_directory(&file.path)?;
             }
             Removal::RewriteJson(contents) => fs::write(&file.path, contents)?,
             Removal::Delete => {
@@ -863,12 +865,173 @@ fn owned_hook_entries(file: &ManagedFile) -> io::Result<Vec<(String, Value)>> {
             .and_then(|hooks| hooks.get(event))
             .and_then(Value::as_array);
         for handler in handlers {
-            if original_handlers.is_none_or(|original| !original.contains(handler)) {
+            if !is_plugin_adapter_handler(handler)
+                && original_handlers.is_none_or(|original| !original.contains(handler))
+            {
                 owned.push((event.clone(), handler.clone()));
             }
         }
     }
     Ok(owned)
+}
+
+/// A hook command Crowded's plugin adapters wrote: it starts with the adapter
+/// env prefix (POSIX or PowerShell form) naming a plugin installed under a
+/// `.crowded/plugins/` directory.
+fn is_plugin_adapter_command(command: &str) -> bool {
+    let command = normalize_separators(command);
+    command
+        .strip_prefix("CLAUDE_PLUGIN_ROOT='")
+        .or_else(|| command.strip_prefix("$env:CLAUDE_PLUGIN_ROOT='"))
+        .and_then(|rest| rest.split_once('\''))
+        .is_some_and(|(root, _)| root.contains("/.crowded/plugins/"))
+}
+
+fn collect_handler_commands<'a>(value: &'a Value, commands: &mut Vec<&'a str>) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                collect_handler_commands(value, commands);
+            }
+        }
+        Value::Object(object) => {
+            for field in ["command", "commandWindows"] {
+                if let Some(command) = object.get(field).and_then(Value::as_str) {
+                    commands.push(command);
+                }
+            }
+            for value in object.values() {
+                collect_handler_commands(value, commands);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A handler whose every command belongs to a plugin adapter. Those handlers
+/// follow the adapter lifecycle (`crowded plugin` enable/disable): they are
+/// neither the user's original content nor the toolbox's own entries. A
+/// handler that mixes in a user command stays user content.
+fn is_plugin_adapter_handler(handler: &Value) -> bool {
+    let mut commands = Vec::new();
+    collect_handler_commands(handler, &mut commands);
+    !commands.is_empty() && commands.into_iter().all(is_plugin_adapter_command)
+}
+
+fn adapter_hook_handlers(document: &Value) -> Vec<(String, Value)> {
+    let Some(hooks) = document.get("hooks").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    hooks
+        .iter()
+        .filter_map(|(event, handlers)| Some((event, handlers.as_array()?)))
+        .flat_map(|(event, handlers)| {
+            handlers
+                .iter()
+                .filter(|handler| is_plugin_adapter_handler(handler))
+                .map(|handler| (event.clone(), handler.clone()))
+        })
+        .collect()
+}
+
+fn hooks_json_text(document: &Value, path: &Path) -> io::Result<String> {
+    let mut output = serde_json::to_string_pretty(document).map_err(invalid_json(path))?;
+    output.push('\n');
+    Ok(output)
+}
+
+/// A hook file's recorded original with plugin-adapter handlers removed. An
+/// older snapshot may have been taken while adapter hooks were present; written
+/// back, they would resurrect hooks the adapter has since removed. The text is
+/// kept byte for byte when there is nothing to strip, and a document that held
+/// only adapter hooks becomes "no original file".
+fn without_adapter_hooks(original: Option<&str>, path: &Path) -> io::Result<Option<String>> {
+    let Some(text) = original else {
+        return Ok(None);
+    };
+    // Unparseable content is left for the existing JSON handling to report.
+    let Ok(mut document) = serde_json::from_str::<Value>(text) else {
+        return Ok(Some(text.to_owned()));
+    };
+    let Some(hooks) = document.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(Some(text.to_owned()));
+    };
+    let mut changed = false;
+    hooks.retain(|_, handlers| {
+        let Some(list) = handlers.as_array_mut() else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|handler| !is_plugin_adapter_handler(handler));
+        if list.len() == before {
+            return true;
+        }
+        changed = true;
+        !list.is_empty()
+    });
+    if !changed {
+        return Ok(Some(text.to_owned()));
+    }
+    if hooks.is_empty()
+        && let Some(object) = document.as_object_mut()
+    {
+        object.remove("hooks");
+    }
+    if document.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(None);
+    }
+    hooks_json_text(&document, path).map(Some)
+}
+
+/// What restoring or regenerating a file starts from. For hook files the
+/// recorded original never supplies plugin-adapter hooks; the ones live in
+/// the file right now are carried over instead, so an enabled adapter keeps
+/// its hooks and a disabled one does not get them back.
+fn snapshot_contents(
+    path: &Path,
+    original: Option<&str>,
+    live: Option<&str>,
+) -> io::Result<Option<String>> {
+    if json_section(path) != Some("hooks") {
+        return Ok(original.map(str::to_owned));
+    }
+    let base = without_adapter_hooks(original, path)?;
+    let live = live
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|document| adapter_hook_handlers(&document))
+        .unwrap_or_default();
+    if live.is_empty() {
+        return Ok(base);
+    }
+    let mut document = parse_json_document(base.as_deref(), path)?;
+    let hooks = document
+        .as_object_mut()
+        .ok_or_else(|| invalid_data(format!("{} must contain a JSON object", path.display())))?
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| {
+            invalid_data(format!(
+                "{} `hooks` must contain a JSON object",
+                path.display()
+            ))
+        })?;
+    for (event, handler) in live {
+        let handlers = hooks
+            .entry(event.clone())
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "{} `hooks.{event}` must contain an array",
+                    path.display()
+                ))
+            })?;
+        if !handlers.contains(&handler) {
+            handlers.push(handler);
+        }
+    }
+    hooks_json_text(&document, path).map(Some)
 }
 
 fn owned_json_entries(file: &ManagedFile, section: &str) -> io::Result<Vec<(String, Value)>> {
@@ -977,7 +1140,11 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
             }
             let current = read_optional(&file.path)?;
             let removal = if current.as_deref() == Some(&file.generated) {
-                Removal::RestoreSnapshot
+                Removal::RestoreSnapshot(snapshot_contents(
+                    &file.path,
+                    file.original.as_deref(),
+                    current.as_deref(),
+                )?)
             } else if current.as_deref() == file.original.as_deref() {
                 Removal::AlreadyRestored
             } else if let Some(current_str) = current.as_deref()
@@ -1038,8 +1205,15 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
             .as_ref()
             .and_then(|state| state.files.iter().find(|file| file.path == path));
         let original = match previous {
-            Some(previous) => previous.original.clone(),
-            None => current.clone(),
+            Some(previous) => previous.original.as_deref(),
+            None => current.as_deref(),
+        };
+        // Plugin-adapter hooks are never the user's original content, even
+        // when an older state recorded them as such.
+        let original = if json_section(&path) == Some("hooks") {
+            without_adapter_hooks(original, &path)?
+        } else {
+            original.map(str::to_owned)
         };
         // Replacing a file Crowded already wrote is only safe when it still
         // holds what Crowded wrote. Hook files are the exception: they keep
@@ -1068,16 +1242,9 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
                     &path,
                 )?
             }
-            (Some(previous), _) => generate(
+            _ => generate(
                 target,
-                previous.original.as_deref(),
-                &config.mcp_servers,
-                &config.opencode_plugins,
-                &path,
-            )?,
-            (None, _) => generate(
-                target,
-                original.as_deref(),
+                snapshot_contents(&path, original.as_deref(), current.as_deref())?.as_deref(),
                 &config.mcp_servers,
                 &config.opencode_plugins,
                 &path,
@@ -1095,14 +1262,11 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
             let file = &old_state.files[index];
             match removal {
                 Removal::AlreadyRestored => {}
-                Removal::RestoreSnapshot => {
-                    if let Some(original) = &file.original {
-                        fs::write(&file.path, original)?;
-                    } else {
-                        fs::remove_file(&file.path)?;
-                        remove_empty_codex_directory(&file.path)?;
-                        remove_empty_opencode_plugin_directory(&file.path)?;
-                    }
+                Removal::RestoreSnapshot(Some(original)) => fs::write(&file.path, original)?,
+                Removal::RestoreSnapshot(None) => {
+                    fs::remove_file(&file.path)?;
+                    remove_empty_codex_directory(&file.path)?;
+                    remove_empty_opencode_plugin_directory(&file.path)?;
                 }
                 Removal::RewriteJson(contents) => fs::write(&file.path, contents)?,
                 Removal::Delete => {
@@ -3123,6 +3287,110 @@ export const CrowdedPulse = async () => {
         fs::write(root.join(".mcp.json"), "{}\n").unwrap();
         assert!(remove(&root).is_err());
         assert!(root.join(STATE_FILE).exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn adapter_handler(root: &Path) -> Value {
+        let plugin = root.join(".crowded/plugins/example");
+        let data = root.join(".crowded/plugin-data/example");
+        let (plugin, data) = (plugin.display(), data.display());
+        serde_json::json!({"hooks": [{
+            "type": "command",
+            "command": format!(
+                "CLAUDE_PLUGIN_ROOT='{plugin}' PLUGIN_ROOT='{plugin}' CLAUDE_PLUGIN_DATA='{data}' PLUGIN_DATA='{data}' node \"{plugin}/hooks/codex/sessionstart.mjs\""
+            )
+        }]})
+    }
+
+    fn session_start_handlers(path: &Path) -> Vec<Value> {
+        let document: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        document["hooks"]["SessionStart"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn plugin_adapter_hooks_are_never_restored_from_the_original() {
+        let root = test_directory();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(
+            root.join("crowded.toml"),
+            r#"
+                [[rooms]]
+                command = "claude"
+                transport = "raw"
+
+                [[rooms]]
+                command = "codex"
+                transport = "raw"
+            "#,
+        )
+        .unwrap();
+        let settings = root.join(".claude/settings.local.json");
+        let user = serde_json::json!({"hooks": [{"type": "command", "command": "echo user"}]});
+        let adapter = adapter_handler(&root);
+        fs::write(
+            &settings,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "hooks": {"SessionStart": [user.clone(), adapter.clone()]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // An enabled adapter keeps its live hook, but the snapshot never
+        // records it as the user's original content.
+        sync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+        let state: ToolboxState =
+            serde_json::from_str(&fs::read_to_string(root.join(STATE_FILE)).unwrap()).unwrap();
+        let recorded = state
+            .files
+            .iter()
+            .find(|file| file.path == settings)
+            .unwrap();
+        let original = recorded.original.as_deref().unwrap();
+        assert!(original.contains("echo user"), "{original}");
+        assert!(!original.contains(".crowded/plugins"), "{original}");
+
+        // Once the adapter removed its hook, resync and remove keep it gone.
+        let mut live: Value =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        live["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|handler| handler != &adapter);
+        fs::write(&settings, serde_json::to_string_pretty(&live).unwrap()).unwrap();
+        resync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&adapter));
+        remove(&root).unwrap();
+        assert_eq!(session_start_handlers(&settings), vec![user.clone()]);
+
+        // A state written by an older Crowded recorded the adapter hook as
+        // original content; neither resync nor remove may bring it back.
+        fs::write(&settings, "{}\n").unwrap();
+        sync(&root).unwrap();
+        let state_path = root.join(STATE_FILE);
+        let mut state: ToolboxState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        for file in &mut state.files {
+            if file.path == settings {
+                file.original = Some(
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hooks": {"SessionStart": [user.clone(), adapter.clone()]}
+                    }))
+                    .unwrap(),
+                );
+            }
+        }
+        fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+        resync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&adapter));
+        assert!(session_start_handlers(&settings).contains(&user));
+        remove(&root).unwrap();
+        assert_eq!(session_start_handlers(&settings), vec![user]);
 
         fs::remove_dir_all(root).unwrap();
     }
