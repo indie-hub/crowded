@@ -1289,9 +1289,10 @@ mod tests {
     fn a_symlinked_marketplace_source_is_refused() {
         let root = fixture_root();
         let installed = v2_fixture(&root, "example");
-        let outside = root.join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, installed.join("linked")).unwrap();
+        // A symlink to another valid plugin layout: only the symlink check
+        // can refuse it, so removing that check turns this test red.
+        let target = installed.join("plugins/claude-code");
+        symlink(&target, installed.join("linked")).unwrap();
         write_json(
             &installed.join(".claude-plugin/marketplace.json"),
             &serde_json::json!({
