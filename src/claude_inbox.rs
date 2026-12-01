@@ -38,6 +38,19 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const RESPONSE_LIMIT: usize = 60 * 1024;
 /// What a started receipt says: submitted is not proof the agent acted on it.
 const STARTED: &str = "submitted";
+
+/// A namespaced hold reason is a mod refusal: `$.prompt.submit` returned
+/// `drop`, so the prompt never started and the message never reached the room.
+/// `STALE_HOLD` is different: `begin` drains waiters whose mail the mod may
+/// already have claimed, so it keeps the hold path and ends `Uncertain` on the
+/// launch change a late receipt can still settle.
+fn held_outcome(reason: String) -> AdapterResult {
+    if reason.starts_with(MOD_HOLD_PREFIX) {
+        AdapterResult::Failed(reason)
+    } else {
+        AdapterResult::Dropped(reason)
+    }
+}
 /// Bound on in-memory claim and late-receipt state so a flood of timeouts
 /// cannot grow either without limit.
 const MAX_CLAIMED: usize = 64;
@@ -273,7 +286,7 @@ impl ClaudeInbox {
         let (sender, receiver) = mpsc::channel();
         {
             if escaped_size(&message.text) > RESPONSE_LIMIT {
-                return AdapterResult::Dropped(TOO_LARGE_HOLD.to_owned());
+                return AdapterResult::Failed(TOO_LARGE_HOLD.to_owned());
             }
             let Ok(mut state) = self.state.lock() else {
                 return AdapterResult::Uncertain;
@@ -297,7 +310,7 @@ impl ClaudeInbox {
         }
         match receiver.recv_timeout(*self.wait.lock().unwrap_or_else(|state| state.into_inner())) {
             Ok(Outcome::Started) => AdapterResult::Accepted(Some(STARTED.to_owned())),
-            Ok(Outcome::Held(reason)) => AdapterResult::Dropped(reason),
+            Ok(Outcome::Held(reason)) => held_outcome(reason),
             Err(_) => self.abandon(&message.id, &receiver),
         }
     }
@@ -370,7 +383,7 @@ impl ClaudeInbox {
         };
         match receiver.try_recv() {
             Ok(Outcome::Started) => return AdapterResult::Accepted(Some(STARTED.to_owned())),
-            Ok(Outcome::Held(reason)) => return AdapterResult::Dropped(reason),
+            Ok(Outcome::Held(reason)) => return held_outcome(reason),
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {}
         }
@@ -1042,7 +1055,7 @@ mod tests {
         assert_eq!(mod_.receipt(&claim, "held", "prompt is open"), 200);
         assert!(matches!(
             held.join().unwrap(),
-            AdapterResult::Dropped(reason) if reason == "Claude mod: prompt is open"
+            AdapterResult::Failed(reason) if reason == "Claude mod: prompt is open"
         ));
     }
 
@@ -1057,8 +1070,8 @@ mod tests {
         let claim = mod_.claim();
         assert_eq!(mod_.receipt(&claim, "held", CLAUDE_HOLD), 200);
         let reason = match held.join().unwrap() {
-            AdapterResult::Dropped(reason) => reason,
-            _ => panic!("a held receipt must drop the message"),
+            AdapterResult::Failed(reason) => reason,
+            _ => panic!("a held receipt must end the message as Failed"),
         };
         assert_ne!(reason, CLAUDE_HOLD);
         assert_eq!(reason, format!("{MOD_HOLD_PREFIX}{CLAUDE_HOLD}"));
@@ -1090,8 +1103,8 @@ mod tests {
             let claim = mod_.claim();
             assert_eq!(raw(&mod_, &claim, extra), 200, "{id}");
             let reason = match held.join().unwrap() {
-                AdapterResult::Dropped(reason) => reason,
-                _ => panic!("a held receipt must drop the message"),
+                AdapterResult::Failed(reason) => reason,
+                _ => panic!("a held receipt must end the message as Failed"),
             };
             assert_eq!(reason, format!("{MOD_HOLD_PREFIX}held the prompt"), "{id}");
             assert!(is_final_hold(&reason), "{id}");
@@ -1203,7 +1216,7 @@ mod tests {
         assert_eq!(mod_.receipt(&claim, "held", "prompt is open"), 200);
         assert!(matches!(
             held.join().unwrap(),
-            AdapterResult::Dropped(reason) if reason == "Claude mod: prompt is open"
+            AdapterResult::Failed(reason) if reason == "Claude mod: prompt is open"
         ));
         assert!(
             quick.peek_late().is_empty(),
@@ -1249,7 +1262,7 @@ mod tests {
 
         let (sender, receiver) = mpsc::channel();
         sender
-            .send(Outcome::Held("prompt is open".to_owned()))
+            .send(Outcome::Held(format!("{MOD_HOLD_PREFIX}prompt is open")))
             .unwrap();
         raced
             .state
@@ -1259,7 +1272,7 @@ mod tests {
             .insert("id-race-held".to_owned(), sender);
         assert!(matches!(
             raced.abandon("id-race-held", &receiver),
-            AdapterResult::Dropped(reason) if reason == "prompt is open"
+            AdapterResult::Failed(reason) if reason == "Claude mod: prompt is open"
         ));
         assert!(
             raced.peek_late().is_empty(),
@@ -1479,7 +1492,7 @@ mod tests {
         let huge = "\"".repeat(40_000);
         assert!(matches!(
             inbox.deliver(&message(1, "id-10", &huge)),
-            AdapterResult::Dropped(reason) if reason == TOO_LARGE_HOLD
+            AdapterResult::Failed(reason) if reason == TOO_LARGE_HOLD
         ));
         assert!(
             mod_.next_claim().is_none(),

@@ -729,6 +729,45 @@ mod tests {
         AdapterResult::Dropped(CLAUDE_HOLD.to_owned())
     }
 
+    /// A send the adapter proves never left ends Failed and does not hold the
+    /// room: later mail is still delivered.
+    #[test]
+    fn a_never_sent_failure_frees_the_room_for_later_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let mut outbox = Outbox::open(&path, 4, 4, 2).unwrap();
+        let b = binding("a", 1);
+        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = outbox
+            .enqueue("s".into(), b.clone(), "too large".into())
+            .unwrap()
+            .id;
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &[],
+                fake(&calls, || AdapterResult::Failed(TOO_LARGE_HOLD.to_owned())),
+            )
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(
+            status_of(&outbox, &first),
+            Status::Failed {
+                reason: TOO_LARGE_HOLD.to_owned()
+            }
+        );
+
+        let second = outbox.enqueue("s".into(), b, "small".into()).unwrap().id;
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(status_of(&outbox, &second), Status::Accepted);
+    }
+
     /// A message that may already have arrived is never resent, and it must
     /// not hold the room's later mail: nothing can settle it within a launch.
     #[test]
@@ -2523,8 +2562,16 @@ mod tests {
             assert_eq!(mod_.receipt(&claim, "held", held_reason), 200);
             wait(&mut outbox, &bindings);
             assert_eq!(
-                hold_of(&mut outbox, &head),
-                Some(format!("{MOD_HOLD_PREFIX}{held_reason}")),
+                outbox
+                    .state
+                    .messages
+                    .iter()
+                    .find(|message| message.id == head)
+                    .unwrap()
+                    .status,
+                Status::Failed {
+                    reason: format!("{MOD_HOLD_PREFIX}{held_reason}")
+                },
                 "held reason {held_reason}"
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1);

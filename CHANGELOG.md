@@ -12,6 +12,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - The generated OpenCode pulse plugin no longer sends `offline` when it is disposed or when a turn is interrupted with reason `shutdown`. Existing workspaces must run `crowded toolbox resync` and restart OpenCode to pick up the new plugin.
 - Releasing a native room's between-sessions hold is now one durable outbox write instead of two unconfirmed commands. A failed write restores the pending mark and shows a failure notice, so held mail is no longer silently stranded or marked failed while the app reports success. Success means the release was queued; confirmation follows on the next pass.
 - A native delivery result that arrives after its room relaunched no longer loses a definite answer: accepted mail stays accepted and a definite failure keeps its reason and counter. Only uncertain or refused results stay uncertain, as before.
+- A Claude native room's mod refusal or a message too large for its mod now ends failed with that reason instead of a final hold. The prompt was never started, so later mail to the room still goes out.
 
 ## [0.52.0] - 2026-11-30
 
