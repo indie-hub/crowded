@@ -13,6 +13,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Releasing a native room's between-sessions hold is now one durable outbox write instead of two unconfirmed commands. A failed write restores the pending mark and shows a failure notice, so held mail is no longer silently stranded or marked failed while the app reports success. Success means the release was queued; confirmation follows on the next pass.
 - A native delivery result that arrives after its room relaunched no longer loses a definite answer: accepted mail stays accepted and a definite failure keeps its reason and counter. Only uncertain or refused results stay uncertain, as before.
 - A Claude native room's mod refusal or a message too large for its mod now ends failed with that reason instead of a final hold. The prompt was never started, so later mail to the room still goes out.
+- When the native outbox opens, holds that prove their message never went out now become failed rows with the same reason: an oversized Claude message, a Claude mod refusal, an unconfirmed save, or one of the earlier never-sent reasons. They stop counting toward the 200-message limit and are never resent. Retryable, pending and stale holds are unchanged.
 
 ## [0.52.0] - 2026-11-30
 

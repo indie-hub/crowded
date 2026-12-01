@@ -18,14 +18,13 @@ use std::{
 
 /// Verbatim-moved session and hold rules, owned by [`crate::native_session`].
 use crate::native_session::{
-    CLAUDE_HOLD, PENDING_HOLD, STALE_HOLD, UNCONFIRMED_FAILED, UNCONFIRMED_HOLD,
-    is_correctable_unconfirmed, is_final_hold, is_retryable_hold, is_stale_hold,
+    CLAUDE_HOLD, MOD_HOLD_PREFIX, PENDING_HOLD, STALE_HOLD, TOO_LARGE_HOLD, UNCONFIRMED_FAILED,
+    UNCONFIRMED_HOLD, is_correctable_unconfirmed, is_final_hold, is_retryable_hold, is_stale_hold,
     is_unconfirmed_failed, same_launch_placeholder, uncertain_expired,
 };
 #[cfg(test)]
 use crate::native_session::{
-    DISCONNECTED_HOLD, MOD_HOLD_PREFIX, TOO_LARGE_HOLD, UNCERTAIN_HOLD, is_unreported_placeholder,
-    unreported_session,
+    DISCONNECTED_HOLD, UNCERTAIN_HOLD, is_unreported_placeholder, unreported_session,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1199,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_whose_save_was_not_confirmed_is_never_sent_and_is_held_after_a_restart() {
+    fn a_message_whose_save_was_not_confirmed_is_never_sent_and_fails_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("outbox.json");
         let b = binding("a", 1);
@@ -1231,15 +1230,25 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(outbox.state.messages[0].status, held);
 
-        // What is on disk says the same after a restart.
+        // The next open makes the never-sent hold terminal, once, and it is
+        // still never sent.
         drop(outbox);
         let mut outbox = Outbox::open(&path, 4, 4, 1).unwrap();
         assert_eq!(outbox.state.messages[0].id, id);
-        assert_eq!(outbox.state.messages[0].status, held);
+        assert_eq!(
+            outbox.state.messages[0].status,
+            Status::Failed {
+                reason: UNCONFIRMED_HOLD.to_owned()
+            }
+        );
+        assert_eq!(outbox.state.counters.failed, 1);
         outbox
             .schedule(&bindings, false, false, &[], fake(&calls, accepted))
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(outbox);
+        let reopened = Outbox::open(&path, 4, 4, 1).unwrap();
+        assert_eq!(reopened.state.counters.failed, 1, "re-counted");
     }
 
     #[test]
@@ -2877,6 +2886,174 @@ mod tests {
                 }));
     }
 
+    /// Never-sent holds of every current kind end Failed on open, saved once;
+    /// retryable, pending and stale holds are left alone.
+    #[test]
+    fn never_sent_holds_of_every_kind_fail_on_open_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let bound = binding("a", 1);
+        let row = |id: &str, hold: Option<&str>| {
+            serde_json::json!({
+                "id": id,
+                "source": "s",
+                "destination": "a",
+                "binding": bound,
+                "text": "old",
+                "hash": format!("{:x}", Sha256::digest(b"old")),
+                "created_ms": 0u128,
+                "sequence": 1u64,
+                "attempts": [],
+                "receipt": null,
+                "status": {"Queued": {"hold": hold}},
+            })
+        };
+        let legacy = "native routing is unavailable";
+        let mod_refusal = format!("{MOD_HOLD_PREFIX}prompt is open");
+        let mod_empty = format!("{MOD_HOLD_PREFIX}held the prompt");
+        let old = serde_json::json!({
+            "messages": [
+                row("too-large", Some(TOO_LARGE_HOLD)),
+                row("mod", Some(&mod_refusal)),
+                row("mod-empty", Some(&mod_empty)),
+                row("unconfirmed", Some(UNCONFIRMED_HOLD)),
+                row("legacy", Some(legacy)),
+                row("retryable", Some(CLAUDE_HOLD)),
+                row("pending", Some(PENDING_HOLD)),
+                row("stale", Some(STALE_HOLD)),
+                row("unheld", None),
+            ],
+            "sequences": {"a": 9},
+        });
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut outbox = Outbox::open(&path, 16, 16, 1).unwrap();
+        for (id, reason) in [
+            ("too-large", TOO_LARGE_HOLD),
+            ("mod", mod_refusal.as_str()),
+            ("mod-empty", mod_empty.as_str()),
+            ("unconfirmed", UNCONFIRMED_HOLD),
+            ("legacy", legacy),
+        ] {
+            assert_eq!(
+                status_of(&outbox, id),
+                Status::Failed {
+                    reason: reason.to_owned()
+                },
+                "{id}"
+            );
+        }
+        for (id, hold) in [
+            ("retryable", CLAUDE_HOLD),
+            ("pending", PENDING_HOLD),
+            ("stale", STALE_HOLD),
+        ] {
+            assert_eq!(
+                status_of(&outbox, id),
+                Status::Queued {
+                    hold: Some(hold.to_owned())
+                },
+                "{id}"
+            );
+        }
+        assert_eq!(status_of(&outbox, "unheld"), Status::Queued { hold: None });
+        assert_eq!(outbox.state.counters.failed, 5);
+
+        // Nothing migrated is offered, even by a pass that would send.
+        let bindings = HashMap::from([("a".to_owned(), bound)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        outbox
+            .schedule(&bindings, true, false, &[], fake(&calls, accepted))
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // The paused pass also retired the stale row; compare with the counter
+        // after that pass, so only a second migration could change it.
+        let settled = outbox.state.counters.failed;
+        drop(outbox);
+        let reopened = Outbox::open(&path, 16, 16, 1).unwrap();
+        assert_eq!(reopened.state.counters.failed, settled, "re-counted");
+        assert_eq!(
+            status_of(&reopened, "mod"),
+            Status::Failed {
+                reason: mod_refusal
+            }
+        );
+        assert_eq!(
+            status_of(&reopened, "retryable"),
+            Status::Queued {
+                hold: Some(CLAUDE_HOLD.to_owned())
+            }
+        );
+    }
+
+    /// A legacy final hold and a new send the adapter proves never left both
+    /// end Failed, and stay so after a reopen.
+    #[test]
+    fn a_legacy_final_hold_and_a_new_never_sent_send_both_end_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let row = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "source": "s",
+                "destination": "a",
+                "binding": b,
+                "text": "old",
+                "hash": format!("{:x}", Sha256::digest(b"old")),
+                "created_ms": 0u128,
+                "sequence": 1u64,
+                "attempts": [],
+                "receipt": null,
+                "status": {"Queued": {"hold": TOO_LARGE_HOLD}},
+            })
+        };
+        let old = serde_json::json!({
+            "messages": [row("legacy")],
+            "sequences": {"a": 1},
+        });
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let mut outbox = Outbox::open(&path, 16, 16, 1).unwrap();
+        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fresh = outbox
+            .enqueue("s".into(), b, "too large".into())
+            .unwrap()
+            .id;
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &[],
+                fake(&calls, || AdapterResult::Failed(TOO_LARGE_HOLD.to_owned())),
+            )
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        for id in ["legacy", fresh.as_str()] {
+            assert_eq!(
+                status_of(&outbox, id),
+                Status::Failed {
+                    reason: TOO_LARGE_HOLD.to_owned()
+                },
+                "{id}"
+            );
+        }
+        assert_eq!(outbox.state.counters.failed, 2);
+
+        drop(outbox);
+        let reopened = Outbox::open(&path, 16, 16, 1).unwrap();
+        assert_eq!(reopened.state.counters.failed, 2);
+        assert_eq!(
+            status_of(&reopened, &fresh),
+            Status::Failed {
+                reason: TOO_LARGE_HOLD.to_owned()
+            }
+        );
+    }
+
     /// A relaunch makes old mail dead; it becomes a visible terminal row once,
     /// while a newer message to the new launch still goes out.
     #[test]
@@ -3214,6 +3391,17 @@ mod tests {
 /// this separate bound keeps it from growing without limit. Nothing is evicted;
 /// reaching it refuses new mail with a clear error.
 const STALE_HELD_LIMIT: usize = 1000;
+
+/// Whether a held row proves its message was never sent, so loading it may
+/// make it terminal. H1's legacy reasons are exact history; TOO_LARGE and an
+/// unconfirmed save are exact current reasons; a mod-prefixed reason is a
+/// refusal, never a delivery, so it matches by prefix.
+fn is_never_sent_hold(reason: &str) -> bool {
+    LEGACY_NEVER_SENT_HOLDS.contains(&reason)
+        || reason == TOO_LARGE_HOLD
+        || reason == UNCONFIRMED_HOLD
+        || reason.starts_with(MOD_HOLD_PREFIX)
+}
 
 /// Never-sent holds written by older builds. No later build produces them and
 /// nothing can release them within a launch, so they terminate on load. The
@@ -3796,7 +3984,7 @@ impl Outbox {
                 m.status = Status::Uncertain;
                 true
             } else if let Status::Queued { hold: Some(reason) } = &m.status {
-                if LEGACY_NEVER_SENT_HOLDS.contains(&reason.as_str()) {
+                if is_never_sent_hold(reason) {
                     m.status = Status::Failed {
                         reason: reason.clone(),
                     };
