@@ -3530,6 +3530,95 @@ mod tests {
         );
     }
 
+    /// Every guard refuses without touching memory or the state file.
+    #[test]
+    fn discard_guard_table_leaves_the_row_and_file_unchanged() {
+        fn fresh(
+            dir: &Path,
+        ) -> (
+            PathBuf,
+            Outbox,
+            crate::native_outbox::Binding,
+            String,
+            String,
+            String,
+        ) {
+            let path = dir.join("outbox.json");
+            let b = binding("a", 1);
+            let mut outbox = Outbox::open(&path, 4, 4, 1).unwrap();
+            let id = outbox
+                .enqueue("s".into(), b.clone(), "held".into())
+                .unwrap()
+                .id;
+            outbox.set_hold(&id, CLAUDE_HOLD).unwrap();
+            let (hash, hold) = held_row(&outbox, &id);
+            (path, outbox, b, id, hash, hold)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Wrong id.
+        let (path, mut outbox, _, _, hash, hold) = fresh(dir.path());
+        let before = fs::read(&path).unwrap();
+        let error = outbox.discard("a", "missing", &hash, &hold).unwrap_err();
+        assert!(error.to_string().contains("no message"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(outbox);
+
+        // Wrong room.
+        let (path, mut outbox, _, id, hash, hold) = fresh(dir.path());
+        let before = fs::read(&path).unwrap();
+        let error = outbox.discard("b", &id, &hash, &hold).unwrap_err();
+        assert!(error.to_string().contains("another room"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(hold_of(&mut outbox, &id), Some(CLAUDE_HOLD.to_owned()));
+        drop(outbox);
+
+        // Wrong message hash.
+        let (path, mut outbox, _, id, _, hold) = fresh(dir.path());
+        let before = fs::read(&path).unwrap();
+        let error = outbox
+            .discard("a", &id, &"0".repeat(64), &hold)
+            .unwrap_err();
+        assert!(error.to_string().contains("hash does not match"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(hold_of(&mut outbox, &id), Some(CLAUDE_HOLD.to_owned()));
+        drop(outbox);
+
+        // Released row (Queued{None}).
+        let path = dir.path().join("released.json");
+        let b = binding("a", 1);
+        let mut outbox = Outbox::open(&path, 4, 4, 1).unwrap();
+        outbox.set_pending(&["a".to_owned()]).unwrap();
+        let id = outbox
+            .enqueue("s".into(), b.clone(), "pending".into())
+            .unwrap()
+            .id;
+        let (hash, _) = held_row(&outbox, &id);
+        outbox.release_pending("a", &b).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = outbox
+            .discard("a", &id, &hash, &"0".repeat(64))
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer held"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(status_of(&outbox, &id), Status::Queued { hold: None });
+        drop(outbox);
+
+        // Terminal row: a second discard is refused.
+        let (path, mut outbox, _, id, hash, hold) = fresh(dir.path());
+        outbox.discard("a", &id, &hash, &hold).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = outbox.discard("a", &id, &hash, &hold).unwrap_err();
+        assert!(error.to_string().contains("already settled"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            status_of(&outbox, &id),
+            Status::Failed {
+                reason: DISCARDED.to_owned()
+            }
+        );
+    }
+
     /// A retryable hold re-held as STALE keeps id/room/hash but changes the
     /// reason; the old digest is refused and the row stays held.
     #[test]
@@ -3974,18 +4063,70 @@ pub(crate) fn fail_discard_at(path: &Path) {
     *guard = Some(path.to_path_buf());
 }
 
+/// Test-only: the outbox path whose next discard save must lose its directory
+/// sync, so a rename that landed is reported as success with a warning.
+#[cfg(test)]
+static DISCARD_SYNC_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Test-only: reports and disarms a discard dir-sync failure for `path`.
+#[cfg(test)]
+fn take_discard_sync_failure(path: &Path) -> bool {
+    let mut guard = DISCARD_SYNC_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_deref() == Some(path) {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
+/// Test-only: makes the next discard save for this outbox fail its directory
+/// sync after the rename (durability uncertain).
+#[cfg(test)]
+pub(crate) fn fail_discard_dir_sync_at(path: &Path) {
+    let mut guard = DISCARD_SYNC_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(path.to_path_buf());
+}
+
 /// Test-only: holds a discard before its save until the test resumes it, so
 /// a real server reply timeout can be driven without sleeps.
 #[cfg(test)]
 static DISCARD_PAUSE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 #[cfg(test)]
+static DISCARD_ENTERED: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
 static DISCARD_RESUME: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Test-only: releases the pause when dropped, including on a panic.
+#[cfg(test)]
+pub(crate) struct DiscardPause {
+    _private: (),
+}
+
+#[cfg(test)]
+impl Drop for DiscardPause {
+    fn drop(&mut self) {
+        resume_discard_at();
+    }
+}
 
 #[cfg(test)]
 fn wait_if_discard_paused(path: &Path) {
     let mut guard = DISCARD_PAUSE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_deref() == Some(path)
+        && let Some(entered) = DISCARD_ENTERED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    {
+        let _ = entered.try_send(());
+    }
     while guard.as_deref() == Some(path) {
         guard = DISCARD_RESUME
             .wait(guard)
@@ -3993,13 +4134,21 @@ fn wait_if_discard_paused(path: &Path) {
     }
 }
 
-/// Test-only: pauses the next discard write for this outbox before its save.
+/// Test-only: pauses the next discard write before its save and signals
+/// `entered` once the worker reaches the gate.
 #[cfg(test)]
-pub(crate) fn pause_discard_at(path: &Path) {
+pub(crate) fn pause_discard_at(
+    path: &Path,
+    entered: std::sync::mpsc::SyncSender<()>,
+) -> DiscardPause {
     let mut guard = DISCARD_PAUSE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(path.to_path_buf());
+    *DISCARD_ENTERED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(entered);
+    DiscardPause { _private: () }
 }
 
 /// Test-only: lets a paused discard write continue.
@@ -4979,10 +5128,6 @@ impl Outbox {
         hash: &str,
         hold_sha256: &str,
     ) -> io::Result<Option<String>> {
-        #[cfg(test)]
-        if take_discard_failure(&self.path) {
-            return Err(io::Error::other("the discard could not be written"));
-        }
         let mut next = self.state.clone();
         let Some(item) = next.messages.iter().find(|m| m.id == message) else {
             return Err(io::Error::other("no message with that id"));
@@ -5027,6 +5172,10 @@ impl Outbox {
         }
         #[cfg(test)]
         wait_if_discard_paused(&self.path);
+        #[cfg(test)]
+        if take_discard_failure(&self.path) {
+            return Err(io::Error::other("the discard could not be written"));
+        }
         let item = next
             .messages
             .iter_mut()
@@ -5037,7 +5186,20 @@ impl Outbox {
         };
         next.counters.failed += 1;
         self.trim_history(&mut next);
-        let uncertain = self.save(&next)?;
+        #[cfg(test)]
+        let restore_sync = if take_discard_sync_failure(&self.path) {
+            let prior = self.sync_parent;
+            self.sync_parent = |_| Err(io::Error::other("injected directory sync failure"));
+            Some(prior)
+        } else {
+            None
+        };
+        let uncertain = self.save(&next);
+        #[cfg(test)]
+        if let Some(prior) = restore_sync {
+            self.sync_parent = prior;
+        }
+        let uncertain = uncertain?;
         self.state = next;
         Ok(uncertain.map(|source| {
             format!(

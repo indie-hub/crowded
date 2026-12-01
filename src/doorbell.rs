@@ -68,7 +68,7 @@ pub(crate) fn test_discard(
     message: &str,
     hash: &str,
     hold_sha256: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let response = client_unix::send_to(
         path,
         &protocol::WireRequest::Discard(protocol::DiscardRequest {
@@ -82,7 +82,7 @@ pub(crate) fn test_discard(
     )
     .map_err(|error| error.to_string())?;
     if response.ok {
-        Ok(response.status)
+        Ok((response.status, response.warning))
     } else {
         Err(response
             .error

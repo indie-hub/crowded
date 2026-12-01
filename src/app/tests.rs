@@ -6676,6 +6676,7 @@ fn the_held_and_discard_verbs_serve_the_real_router_end_to_end() {
     assert_eq!(listed.rows[0].hash, hash);
     assert_eq!(listed.rows[0].hold_sha256.as_deref(), Some(hold.as_str()));
 
+    crate::native_outbox::fail_discard_dir_sync_at(rig.router.as_ref().unwrap().outbox_path());
     let (discarded_tx, discarded_rx) = std::sync::mpsc::channel();
     let sender = discarded_tx.clone();
     let path = socket.clone();
@@ -6688,7 +6689,7 @@ fn the_held_and_discard_verbs_serve_the_real_router_end_to_end() {
             &path, &then, room, &message, &digest, &held,
         ));
     });
-    let status = loop {
+    let (status, warning) = loop {
         rig.dispatch();
         if let Ok(answer) = discarded_rx.try_recv() {
             break answer.expect("the discard was rejected");
@@ -6697,6 +6698,8 @@ fn the_held_and_discard_verbs_serve_the_real_router_end_to_end() {
     };
     client.join().unwrap();
     assert_eq!(status, "discarded");
+    let warning = warning.expect("the durability warning reached the client");
+    assert!(warning.contains("durability is uncertain"), "{warning}");
     let after_status = rig
         .router
         .as_ref()
@@ -6780,7 +6783,8 @@ fn a_discard_whose_reply_expires_says_the_outcome_is_unknown() {
         assert!(Instant::now() < deadline, "the snapshot never held the row");
     };
 
-    crate::native_outbox::pause_discard_at(&path);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let _pause = crate::native_outbox::pause_discard_at(&path, entered_tx);
     let (tx, rx) = std::sync::mpsc::channel();
     let sender = tx.clone();
     let socket_path = socket.clone();
@@ -6798,6 +6802,16 @@ fn a_discard_whose_reply_expires_says_the_outcome_is_unknown() {
             &held,
         ));
     });
+    loop {
+        rig.dispatch();
+        if entered_rx.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker never reached the pre-save pause"
+        );
+    }
     let error = loop {
         rig.dispatch();
         if let Ok(answer) = rx.try_recv() {
@@ -6876,4 +6890,125 @@ fn a_discard_whose_reply_expires_says_the_outcome_is_unknown() {
     };
     client.join().unwrap();
     assert!(error.contains("already settled"), "{error}");
+}
+
+#[cfg(all(test, unix))]
+fn crowded_binary() -> std::path::PathBuf {
+    let mut path = std::env::current_exe().unwrap();
+    path.pop();
+    if path.file_name().is_some_and(|name| name == "deps") {
+        path.pop();
+    }
+    path.push("crowded");
+    path
+}
+
+/// The real binary, not the client helper, discards through the real doorbell,
+/// app dispatch, router and outbox. Only delivery is faked.
+#[cfg(all(test, unix))]
+#[test]
+fn the_real_cli_discards_through_the_real_app() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (panes, mut router, _fake) = {
+        let _state = crate::pane::session_state::StateRootGuard::isolated();
+        report_test_opencode_room_at(root.path(), cwd.path(), "ses_cli", "1")
+    };
+    router.as_mut().unwrap().mark_pending(0).unwrap();
+    let doorbell = crate::doorbell::Doorbell::start(1).unwrap();
+    let socket = doorbell.path().to_owned();
+    let token = doorbell.token(0).to_owned();
+    let mut rig = ReportDispatch::with_real_doorbell(panes, router, doorbell);
+    rig.send_mail(0, "held for the real CLI").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (id, hash, hold, room) = loop {
+        rig.dispatch();
+        if let Some(row) = rig
+            .router
+            .as_ref()
+            .unwrap()
+            .messages()
+            .iter()
+            .find(|message| {
+                matches!(
+                    &message.status,
+                    crate::native_outbox::Status::Queued { hold: Some(reason) }
+                        if reason == crate::native_session::PENDING_HOLD
+                )
+            })
+        {
+            let room: usize = row.destination.parse().unwrap();
+            let reason = match &row.status {
+                crate::native_outbox::Status::Queued { hold: Some(reason) } => reason.clone(),
+                _ => unreachable!(),
+            };
+            break (
+                row.id.clone(),
+                row.hash.clone(),
+                format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(reason.as_bytes())
+                ),
+                room,
+            );
+        }
+        assert!(Instant::now() < deadline, "the snapshot never held the row");
+    };
+
+    let binary = crowded_binary();
+    assert!(
+        binary.exists(),
+        "the crowded binary was not built: {binary:?}"
+    );
+    let mut child = std::process::Command::new(&binary)
+        .args([
+            "discard",
+            &room.to_string(),
+            &id,
+            "--hash",
+            hash.as_str(),
+            "--hold-sha256",
+            hold.as_str(),
+        ])
+        .env("CROWDED_TOKEN", token.clone())
+        .env("CROWDED_SOCKET", socket.clone())
+        .env("CROWDED_ROOM", "1")
+        .env_remove("CROWDED_BIN")
+        .env_remove("CROWDED_SESSION")
+        .env_remove("CROWDED_DIR")
+        .env_remove("CROWDED_LAUNCH_GENERATION")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    loop {
+        rig.dispatch();
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the real CLI never finished");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the CLI prints JSON");
+    assert_eq!(printed["status"], "discarded");
+    assert!(matches!(
+        &rig.router
+            .as_ref()
+            .unwrap()
+            .messages()
+            .iter()
+            .find(|message| message.id == id)
+            .unwrap()
+            .status,
+        crate::native_outbox::Status::Failed { reason }
+            if reason == crate::native_session::DISCARDED
+    ));
 }

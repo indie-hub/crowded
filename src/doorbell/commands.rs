@@ -869,6 +869,9 @@ pub(crate) fn discard_command() -> Result<(), Box<dyn std::error::Error>> {
         }),
         CLIENT_DEADLINE,
     )?;
+    if let Some(warning) = response.warning.as_deref() {
+        eprintln!("crowded: discarded, but {warning}");
+    }
     println!("{}", serde_json::to_string(&response)?);
     response.into_result("Doorbell rejected discard request")
 }

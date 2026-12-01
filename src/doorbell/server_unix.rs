@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -95,6 +95,12 @@ impl Doorbell {
     #[cfg(test)]
     pub(crate) fn token(&self, room: usize) -> &str {
         &self.tokens[room]
+    }
+
+    /// Test-only: blocks for the next event instead of polling with sleeps.
+    #[cfg(test)]
+    pub(crate) fn recv_event(&self, wait: Duration) -> Result<DoorbellEvent, RecvTimeoutError> {
+        self.events.recv_timeout(wait)
     }
 }
 
@@ -954,23 +960,16 @@ mod tests {
         assert_eq!(response["error"], "invalid capability");
 
         let client = send(path, token, "discard-roundtrip");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            match doorbell.try_recv() {
-                Ok(DoorbellEvent::Discard(request)) => {
-                    assert_eq!(request.room(), 2);
-                    assert_eq!(request.message(), "message-id");
-                    assert_eq!(request.hash(), "a".repeat(64));
-                    assert_eq!(request.hold_sha256(), "b".repeat(64));
-                    request.reply_discarded();
-                    break;
-                }
-                Ok(_) => panic!("unexpected Doorbell event"),
-                Err(TryRecvError::Empty) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("discard request did not arrive: {error}"),
+        match doorbell.recv_event(Duration::from_secs(2)) {
+            Ok(DoorbellEvent::Discard(request)) => {
+                assert_eq!(request.room(), 2);
+                assert_eq!(request.message(), "message-id");
+                assert_eq!(request.hash(), "a".repeat(64));
+                assert_eq!(request.hold_sha256(), "b".repeat(64));
+                request.reply_discarded();
             }
+            Ok(_) => panic!("unexpected Doorbell event"),
+            Err(error) => panic!("discard request did not arrive: {error}"),
         }
         let response = serde_json::to_value(client.join().unwrap()).unwrap();
         assert_eq!(response["status"], "discarded");

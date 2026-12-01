@@ -2990,6 +2990,9 @@ pub(crate) fn doorbell_reply(envelope: crate::doorbell::DoorbellEnvelope) -> nat
         native_route::NativeReply::Uncertain => envelope.reply_native("uncertain", id),
         native_route::NativeReply::Failed(reason) => envelope.reply_failed(reason),
         native_route::NativeReply::Discarded => envelope.reply_native("discarded", id),
+        native_route::NativeReply::DiscardedWithWarning(_) => {
+            envelope.reply_native("discarded", id)
+        }
     })
 }
 
@@ -3492,6 +3495,9 @@ where
                         let reply: native_route::Reply =
                             Box::new(move |_, outcome| match outcome {
                                 native_route::NativeReply::Discarded => request.reply_discarded(),
+                                native_route::NativeReply::DiscardedWithWarning(warning) => {
+                                    request.reply_discarded_with_warning(warning)
+                                }
                                 native_route::NativeReply::Failed(error) => {
                                     request.reply_failed(error)
                                 }

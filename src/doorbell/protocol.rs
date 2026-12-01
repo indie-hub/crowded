@@ -371,6 +371,9 @@ pub(crate) struct WireResponse {
     pub(super) rooms: Option<Vec<RosterRoom>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) held: Option<HeldReply>,
+    /// A success whose durability is uncertain; the client must show it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) warning: Option<String>,
 }
 
 /// One held native message, as `crowded held` reports it. It never carries the
@@ -413,6 +416,7 @@ impl WireResponse {
             error: None,
             rooms: None,
             held: None,
+            warning: None,
         }
     }
 
@@ -424,6 +428,7 @@ impl WireResponse {
             error: None,
             rooms: Some(rooms),
             held: None,
+            warning: None,
         }
     }
 
@@ -435,6 +440,7 @@ impl WireResponse {
             error: None,
             rooms: None,
             held: Some(reply),
+            warning: None,
         }
     }
 
@@ -446,6 +452,19 @@ impl WireResponse {
             error: Some(error.into()),
             rooms: None,
             held: None,
+            warning: None,
+        }
+    }
+
+    pub(super) fn accepted_with_warning(status: &str, warning: String) -> Self {
+        Self {
+            ok: true,
+            status: status.to_owned(),
+            envelope_id: None,
+            error: None,
+            rooms: None,
+            held: None,
+            warning: Some(warning),
         }
     }
 }
@@ -649,6 +668,13 @@ impl DoorbellDiscard {
 
     pub(crate) fn reply_discarded(self) {
         let _ = self.reply.send(WireResponse::accepted("discarded", None));
+    }
+
+    pub(crate) fn reply_discarded_with_warning(self, warning: impl Into<String>) {
+        let _ = self.reply.send(WireResponse::accepted_with_warning(
+            "discarded",
+            warning.into(),
+        ));
     }
 
     pub(crate) fn reply_failed(self, error: impl Into<String>) {

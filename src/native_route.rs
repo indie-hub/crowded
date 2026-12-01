@@ -187,6 +187,8 @@ pub(crate) enum NativeReply {
     Failed(String),
     /// The operator discarded this held row; it will never be sent.
     Discarded,
+    /// The discard is in place but its durability is uncertain.
+    DiscardedWithWarning(String),
 }
 
 /// Called once with the mailroom envelope number and the outcome.
@@ -341,6 +343,10 @@ pub(crate) struct NativeRouter {
     /// Rows read before the worker's first settle, used as the prior snapshot
     /// for the startup update so a transition there is still announced once.
     startup_prior: Vec<Message>,
+    /// Test-only events injected before the outbox channel, so `drain` can be
+    /// driven with a tagged event a test controls.
+    #[cfg(test)]
+    injected: std::collections::VecDeque<TaggedEvent>,
     paused: bool,
     unavailable: Option<String>,
 }
@@ -475,6 +481,8 @@ impl NativeRouter {
             shown: HashMap::new(),
             messages: Vec::new(),
             startup_prior,
+            #[cfg(test)]
+            injected: std::collections::VecDeque::new(),
             paused: true,
             unavailable: None,
         };
@@ -1428,16 +1436,34 @@ impl NativeRouter {
         Some(self.waiting.remove(position).1)
     }
 
+    /// The next outbox answer: test-injected events first, then the worker.
+    fn next_tagged(&mut self) -> Option<TaggedEvent> {
+        #[cfg(test)]
+        if let Some(event) = self.injected.pop_front() {
+            return Some(event);
+        }
+        self.outbox().events.try_recv().ok()
+    }
+
+    /// Test-only: queues an event under a command id, ahead of the worker.
+    #[cfg(test)]
+    pub(crate) fn inject_event(&mut self, id: u64, event: Event) {
+        self.injected.push_back(TaggedEvent { id, event });
+    }
+
     fn drain(&mut self, now: Instant, mailroom: &mut Mailroom) -> Vec<(String, NoticeSeverity)> {
         let mut notices = Vec::new();
-        while let Ok(TaggedEvent { id, event }) = self.outbox().events.try_recv() {
+        while let Some(TaggedEvent { id, event }) = self.next_tagged() {
             // A release whose directory sync failed is still a success (D2):
             // show the warning and treat the reply exactly as an Updated, so
             // the snapshot refreshes and the release waiter is dropped; the
             // room is never restored.
-            if let Event::UpdatedWithWarning { warning, .. } = &event {
+            let warning = if let Event::UpdatedWithWarning { warning, .. } = &event {
                 notices.push((warning.clone(), NoticeSeverity::Warning));
-            }
+                Some(warning.clone())
+            } else {
+                None
+            };
             match event {
                 Event::Queued(queued) => {
                     if let Some(Waiting::Enqueue { envelope, reply }) = self.take_waiting(id) {
@@ -1492,7 +1518,12 @@ impl NativeRouter {
                             }
                         }
                         Some(Waiting::Discard { room, reply }) => {
-                            reply(0, NativeReply::Discarded);
+                            match warning {
+                                Some(warning) => {
+                                    reply(0, NativeReply::DiscardedWithWarning(warning))
+                                }
+                                None => reply(0, NativeReply::Discarded),
+                            }
                             notices.push((
                                 format!(
                                     "native delivery: {} discarded one held message",
@@ -4826,12 +4857,13 @@ mod tests {
         assert!(router.held_mail(10_000, None).is_err());
     }
 
-    /// A discard waiter is answered only by its own command id; a stray
-    /// update must not complete it.
+    /// The production drain answers a discard waiter only on its own command
+    /// id; an unrelated Updated (injected first) must not complete it.
     #[test]
-    fn a_discard_waiter_is_keyed_by_its_command_id() {
+    fn a_stray_updated_does_not_answer_a_discard_waiter() {
         let root = tempfile::tempdir().unwrap();
         let mut router = NativeRouter::start(state_path(root.path()), Vec::new()).unwrap();
+        let mut mailroom = Mailroom::new(10);
         let (tx, rx) = std::sync::mpsc::channel();
         router.waiting.push((
             7,
@@ -4842,16 +4874,24 @@ mod tests {
                 }),
             },
         ));
-        assert!(router.take_waiting(8).is_none());
+
+        router.inject_event(8, Event::Updated(Vec::new()));
+        let _ = router.drain(Instant::now(), &mut mailroom);
         assert!(
             rx.try_recv().is_err(),
-            "a stray id must not answer the discard"
+            "a stray update answered the discard"
         );
-        assert!(matches!(
-            router.take_waiting(7),
-            Some(Waiting::Discard { .. })
-        ));
-        assert!(rx.try_recv().is_err(), "taking the waiter must not reply");
+        assert!(
+            router.waiting.iter().any(|(id, _)| *id == 7),
+            "the waiter was consumed by another id"
+        );
+
+        router.inject_event(7, Event::Updated(Vec::new()));
+        let _ = router.drain(Instant::now(), &mut mailroom);
+        assert!(
+            matches!(rx.try_recv(), Ok(NativeReply::Discarded)),
+            "the matching id must answer the discard"
+        );
     }
 
     /// The budget applies to the serialized `HeldReply` at its exact edge:
