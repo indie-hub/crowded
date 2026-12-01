@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -315,6 +316,7 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
     }
 
     let mut hooks = Vec::new();
+    let mut claude_source: Option<PathBuf> = None;
     for (manifest_path, target, conventional_hooks) in [
         (
             ".claude-plugin/plugin.json",
@@ -351,6 +353,12 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
             None
         };
         let plugin_root = claude_root.as_deref().unwrap_or(&installed);
+        if claude_root.is_some() {
+            claude_source = claude_root
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&installed).ok())
+                .map(Path::to_path_buf);
+        }
         let manifest = match &claude_root {
             Some(selected_root) => {
                 let selected_path = selected_root.join(".claude-plugin/plugin.json");
@@ -409,6 +417,7 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
 
     let mut links = Vec::new();
     collect_adapter_links(name, &installed, ".opencode/plugins", &mut links)?;
+    collect_bundled_opencode_link(name, &installed, claude_source.as_deref(), &mut links)?;
     collect_adapter_links(name, &installed, ".opencode/command", &mut links)?;
     Ok(AdapterState {
         version: ADAPTER_VERSION,
@@ -686,6 +695,61 @@ fn adapt_hook_commands(
     }
 }
 
+fn adapter_link_target(name: &str, installed: &Path, source: &Path, file: &OsStr) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut absolute = PathBuf::new();
+        absolute.extend(installed.components());
+        absolute.extend(source.components());
+        absolute.push(file);
+        absolute
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("../../")
+            .join(INSTALLS_DIRECTORY)
+            .join(name)
+            .join(source)
+            .join(file)
+    }
+}
+
+/// v2 ships its OpenCode entry inside the marketplace-selected Claude plugin,
+/// not at the install root. Link it under the conventional name so the existing
+/// OpenCode load machinery sees it.
+fn collect_bundled_opencode_link(
+    name: &str,
+    installed: &Path,
+    source: Option<&Path>,
+    links: &mut Vec<AdapterLink>,
+) -> io::Result<()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let relative = source.join("opencode/plugin.js");
+    if !installed.join(&relative).try_exists()? {
+        return Ok(());
+    }
+    // A linked or escaping entry must not become an OpenCode plugin.
+    safe_plugin_file(installed, &relative.to_string_lossy())?;
+    let path = Path::new(".opencode/plugins").join(format!("{name}.js"));
+    if links.iter().any(|link| link.path == path) {
+        return Ok(());
+    }
+    links.push(AdapterLink {
+        path,
+        target: adapter_link_target(
+            name,
+            installed,
+            &source.join("opencode"),
+            OsStr::new("plugin.js"),
+        ),
+        copied: false,
+    });
+    links.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(())
+}
+
 fn collect_adapter_links(
     name: &str,
     installed: &Path,
@@ -732,20 +796,7 @@ fn collect_adapter_links(
             // targets, so file links do the same on Windows (built
             // component-wise so no mixed separators survive). Unix keeps
             // relative targets.
-            #[cfg(windows)]
-            target: {
-                let mut absolute = PathBuf::new();
-                absolute.extend(installed.components());
-                absolute.extend(Path::new(relative_directory).components());
-                absolute.push(&file);
-                absolute
-            },
-            #[cfg(not(windows))]
-            target: PathBuf::from("../../")
-                .join(INSTALLS_DIRECTORY)
-                .join(name)
-                .join(relative_directory)
-                .join(file),
+            target: adapter_link_target(name, installed, Path::new(relative_directory), &file),
             copied: false,
         });
     }
@@ -1266,6 +1317,49 @@ mod tests {
                 "hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}
             }),
         );
+    }
+
+    #[test]
+    fn bundled_opencode_plugin_is_linked() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let link = plan
+            .links
+            .iter()
+            .find(|link| link.path == Path::new(".opencode/plugins/example.js"))
+            .unwrap();
+        assert_eq!(
+            link.target,
+            PathBuf::from("../../")
+                .join(INSTALLS_DIRECTORY)
+                .join("example")
+                .join("plugins/claude-code/opencode/plugin.js")
+        );
+
+        let state = enable_adapters(&root, "example").unwrap();
+        assert!(state
+            .links
+            .iter()
+            .any(|link| link.path == Path::new(".opencode/plugins/example.js")));
+        assert!(root.join(".opencode/plugins/example.js").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_opencode_bundle_is_not_linked() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        let bundle = installed.join("plugins/claude-code/opencode/plugin.js");
+        fs::remove_file(&bundle).unwrap();
+        fs::write(root.join("outside.js"), "export default {};\n").unwrap();
+        symlink(root.join("outside.js"), &bundle).unwrap();
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".opencode/plugins/example.js").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
