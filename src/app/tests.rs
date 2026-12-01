@@ -284,6 +284,7 @@ pub(crate) fn report_test_opencode_room(
 
 /// The same room, with a chosen destination name: production rooms are
 /// numeric, so an end-to-end doorbell test uses "1".
+#[cfg(all(test, unix))]
 pub(crate) fn report_test_opencode_room_at(
     root: &std::path::Path,
     cwd: &std::path::Path,
