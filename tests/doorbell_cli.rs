@@ -177,3 +177,44 @@ fn held_help_prints_the_freshness_wording_without_a_socket() {
     assert!(stdout.contains("no hard bound"), "{stdout}");
     assert!(stdout.contains("last outbox reply"), "{stdout}");
 }
+
+#[test]
+fn discard_sends_the_guard_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("discard.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let hash = "a".repeat(64);
+    let hold = "b".repeat(64);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["kind"], "discard");
+        assert_eq!(request["room"], 2);
+        assert_eq!(request["message"], "held-id");
+        assert_eq!(request["hash"], "a".repeat(64));
+        assert_eq!(request["hold_sha256"], "b".repeat(64));
+        stream
+            .write_all(b"{\"ok\":true,\"status\":\"discarded\"}\n")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+
+    let (code, stdout, stderr) = run_full(
+        &[
+            "discard",
+            "2",
+            "held-id",
+            "--hash",
+            hash.as_str(),
+            "--hold-sha256",
+            hold.as_str(),
+        ],
+        &path,
+    );
+    server.join().unwrap();
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(printed["status"], "discarded");
+}

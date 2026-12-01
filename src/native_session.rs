@@ -37,6 +37,10 @@ pub(crate) const MOD_HOLD_PREFIX: &str = "Claude mod: ";
 /// was lost, and a later authenticated receipt may still correct it.
 pub(crate) const UNCONFIRMED_FAILED: &str =
     "delivery was not confirmed; it may have arrived; not resent";
+/// The terminal state of a row the operator discarded. It promises only that
+/// the row will not be sent again: a row held after an attempt may have
+/// arrived before the hold.
+pub(crate) const DISCARDED: &str = "discarded by the operator; not resent";
 /// How long an unconfirmed row gets after its last attempt. Provisional: a
 /// per-guest bound needs a measured late-receipt distribution.
 pub(crate) const UNCERTAIN_BOUND_MS: u128 = 600_000;

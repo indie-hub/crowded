@@ -18,9 +18,10 @@ use std::{
 
 /// Verbatim-moved session and hold rules, owned by [`crate::native_session`].
 use crate::native_session::{
-    CLAUDE_HOLD, MOD_HOLD_PREFIX, PENDING_HOLD, STALE_HOLD, TOO_LARGE_HOLD, UNCONFIRMED_FAILED,
-    UNCONFIRMED_HOLD, is_correctable_unconfirmed, is_final_hold, is_retryable_hold, is_stale_hold,
-    is_unconfirmed_failed, same_launch_placeholder, uncertain_expired,
+    CLAUDE_HOLD, DISCARDED, MOD_HOLD_PREFIX, PENDING_HOLD, STALE_HOLD, TOO_LARGE_HOLD,
+    UNCONFIRMED_FAILED, UNCONFIRMED_HOLD, is_correctable_unconfirmed, is_final_hold,
+    is_retryable_hold, is_stale_hold, is_unconfirmed_failed, same_launch_placeholder,
+    uncertain_expired,
 };
 #[cfg(test)]
 use crate::native_session::{
@@ -3453,6 +3454,214 @@ mod tests {
         assert_eq!(outbox.state.messages[0].status, Status::Accepted);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    fn sha_of(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+
+    fn row_hash(outbox: &Outbox, id: &str) -> String {
+        outbox
+            .state
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .unwrap()
+            .hash
+            .clone()
+    }
+
+    fn held_row(outbox: &Outbox, id: &str) -> (String, String) {
+        let row = outbox
+            .state
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+            .unwrap();
+        let hold = match &row.status {
+            Status::Queued { hold: Some(hold) } => hold.clone(),
+            other => panic!("{id} is not held: {other:?}"),
+        };
+        (row.hash.clone(), sha_of(&hold))
+    }
+
+    /// A discard frees the capacity slot and the room's later mail is sent;
+    /// the discarded id is never offered to the adapter.
+    #[test]
+    fn discard_frees_capacity_and_later_mail_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, 1, 10, 2).unwrap();
+        outbox.set_pending(&["a".to_owned()]).unwrap();
+        let id = outbox
+            .enqueue("s".into(), b.clone(), "held".into())
+            .unwrap()
+            .id;
+        let (hash, hold) = held_row(&outbox, &id);
+        assert!(
+            outbox
+                .enqueue("s".into(), b.clone(), "blocked".into())
+                .is_err()
+        );
+
+        let warning = outbox.discard("a", &id, &hash, &hold).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(
+            status_of(&outbox, &id),
+            Status::Failed {
+                reason: DISCARDED.to_owned()
+            }
+        );
+        assert_eq!(outbox.state.counters.failed, 1);
+
+        outbox.set_pending(&[]).unwrap();
+        let later = outbox.enqueue("s".into(), b, "later".into()).unwrap().id;
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(status_of(&outbox, &later), Status::Accepted);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the discarded row was offered"
+        );
+    }
+
+    /// A retryable hold re-held as STALE keeps id/room/hash but changes the
+    /// reason; the old digest is refused and the row stays held.
+    #[test]
+    fn discard_refuses_a_reheld_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let next = binding("a", 2);
+        let next_bindings = HashMap::from([("a".to_owned(), next)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        let id = outbox.enqueue("s".into(), b, "held".into()).unwrap().id;
+        outbox.set_hold(&id, CLAUDE_HOLD).unwrap();
+        let (hash, _) = held_row(&outbox, &id);
+        outbox
+            .schedule(&next_bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        assert_eq!(hold_of(&mut outbox, &id), Some(STALE_HOLD.to_owned()));
+
+        let error = outbox
+            .discard("a", &id, &hash, &sha_of(CLAUDE_HOLD))
+            .unwrap_err();
+        assert!(error.to_string().contains("the hold changed"), "{error}");
+        assert_eq!(hold_of(&mut outbox, &id), Some(STALE_HOLD.to_owned()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// An uncertain row may have arrived; discard refuses it and never resends.
+    #[test]
+    fn discard_refuses_an_uncertain_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        let id = outbox.enqueue("s".into(), b, "held".into()).unwrap().id;
+        let hash = row_hash(&outbox, &id);
+        outbox
+            .schedule(
+                &bindings,
+                false,
+                false,
+                &[],
+                fake(&calls, || AdapterResult::Uncertain),
+            )
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(status_of(&outbox, &id), Status::Uncertain);
+
+        let error = outbox
+            .discard("a", &id, &hash, &sha_of("any reason"))
+            .unwrap_err();
+        assert!(error.to_string().contains("uncertain"), "{error}");
+        assert_eq!(status_of(&outbox, &id), Status::Uncertain);
+    }
+
+    /// A save error refuses and leaves the row intact; a rename-landed /
+    /// dir-sync failure is success with a warning and survives a reopen.
+    #[test]
+    fn discard_reports_save_failures_and_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        let id = outbox.enqueue("s".into(), b, "held".into()).unwrap().id;
+        outbox.set_hold(&id, CLAUDE_HOLD).unwrap();
+        let (hash, hold) = held_row(&outbox, &id);
+
+        fail_discard_at(&path);
+        let error = outbox.discard("a", &id, &hash, &hold).unwrap_err();
+        assert!(
+            error.to_string().contains("could not be written"),
+            "{error}"
+        );
+        assert_eq!(hold_of(&mut outbox, &id), Some(CLAUDE_HOLD.to_owned()));
+
+        outbox.sync_parent = |_| Err(io::Error::other("injected directory sync failure"));
+        let warning = outbox.discard("a", &id, &hash, &hold).unwrap();
+        assert!(warning.is_some(), "a dir-sync failure is a warning");
+        assert!(matches!(status_of(&outbox, &id), Status::Failed { .. }));
+
+        drop(outbox);
+        let reopened = Outbox::open(&path, 2, 2, 1).unwrap();
+        assert_eq!(
+            status_of(&reopened, &id),
+            Status::Failed {
+                reason: DISCARDED.to_owned()
+            }
+        );
+        assert_eq!(reopened.state.counters.failed, 1);
+    }
+
+    /// A send already in flight cannot be discarded; it completes once.
+    #[test]
+    fn discard_refuses_a_row_being_sent() {
+        struct Gate {
+            entered: mpsc::SyncSender<()>,
+            release: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+        impl Adapter for Gate {
+            fn send(&self, _: Message) -> AdapterResult {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().unwrap().recv();
+                accepted()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let b = binding("a", 1);
+        let bindings = HashMap::from([("a".to_owned(), b.clone())]);
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        let id = outbox.enqueue("s".into(), b, "held".into()).unwrap().id;
+        let hash = row_hash(&outbox, &id);
+        let (entered_tx, entered) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let gate = Arc::new(Gate {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        outbox.schedule(&bindings, false, false, &[], gate).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let error = outbox
+            .discard("a", &id, &hash, &sha_of("any reason"))
+            .unwrap_err();
+        assert!(error.to_string().contains("being sent"), "{error}");
+        release.send(()).unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(status_of(&outbox, &id), Status::Accepted);
+    }
 }
 
 /// Mail held for an earlier launch never counts toward the live capacity, so
@@ -3603,6 +3812,14 @@ pub(crate) enum Command {
         hash: String,
         outcome: Resolution,
     },
+    /// Ends one held row without sending it. The guard compares the row's
+    /// current destination, hash, exact hold digest and held status.
+    Discard {
+        room: String,
+        message: String,
+        hash: String,
+        hold_sha256: String,
+    },
 }
 
 /// How an uncertain message was settled by outside evidence.
@@ -3729,6 +3946,70 @@ pub(crate) fn fail_release_pending_nth(path: &Path, nth: usize) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some((path.to_path_buf(), nth.max(1)));
+}
+
+/// Test-only: the outbox path whose next discard write must fail.
+#[cfg(test)]
+static DISCARD_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Test-only: reports and disarms a discard failure armed for `path`.
+#[cfg(test)]
+fn take_discard_failure(path: &Path) -> bool {
+    let mut guard = DISCARD_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_deref() == Some(path) {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
+/// Test-only: makes the next discard write for this outbox fail.
+#[cfg(test)]
+pub(crate) fn fail_discard_at(path: &Path) {
+    let mut guard = DISCARD_FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(path.to_path_buf());
+}
+
+/// Test-only: holds a discard before its save until the test resumes it, so
+/// a real server reply timeout can be driven without sleeps.
+#[cfg(test)]
+static DISCARD_PAUSE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static DISCARD_RESUME: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(test)]
+fn wait_if_discard_paused(path: &Path) {
+    let mut guard = DISCARD_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while guard.as_deref() == Some(path) {
+        guard = DISCARD_RESUME
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Test-only: pauses the next discard write for this outbox before its save.
+#[cfg(test)]
+pub(crate) fn pause_discard_at(path: &Path) {
+    let mut guard = DISCARD_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(path.to_path_buf());
+}
+
+/// Test-only: lets a paused discard write continue.
+#[cfg(test)]
+pub(crate) fn resume_discard_at() {
+    let mut guard = DISCARD_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+    DISCARD_RESUME.notify_all();
 }
 
 /// Test-only: the one outbox path whose next schedule must fail, so a
@@ -3886,6 +4167,20 @@ impl BackgroundOutbox {
                     } => outbox
                         .resolve(&id, &binding, &hash, outcome)
                         .map(|()| Event::Updated(outbox.state.messages.clone())),
+                    Command::Discard {
+                        room,
+                        message,
+                        hash,
+                        hold_sha256,
+                    } => outbox
+                        .discard(&room, &message, &hash, &hold_sha256)
+                        .map(|warning| match warning {
+                            None => Event::Updated(outbox.state.messages.clone()),
+                            Some(warning) => Event::UpdatedWithWarning {
+                                messages: outbox.state.messages.clone(),
+                                warning,
+                            },
+                        }),
                 };
                 let event = match result {
                     Ok(event) => event,
@@ -4672,6 +4967,83 @@ impl Outbox {
         }
         self.trim_history(&mut next);
         self.update(next, id)
+    }
+
+    /// Ends one held row without sending it. Every guard reads the row's
+    /// CURRENT state on the worker thread, so a schedule that ran first makes
+    /// the discard refuse and a discard that ran first leaves nothing to send.
+    pub fn discard(
+        &mut self,
+        room: &str,
+        message: &str,
+        hash: &str,
+        hold_sha256: &str,
+    ) -> io::Result<Option<String>> {
+        #[cfg(test)]
+        if take_discard_failure(&self.path) {
+            return Err(io::Error::other("the discard could not be written"));
+        }
+        let mut next = self.state.clone();
+        let Some(item) = next.messages.iter().find(|m| m.id == message) else {
+            return Err(io::Error::other("no message with that id"));
+        };
+        if item.destination != room {
+            return Err(io::Error::other("the message belongs to another room"));
+        }
+        if item.hash != hash {
+            return Err(io::Error::other("the message hash does not match"));
+        }
+        match &item.status {
+            Status::Queued { hold: Some(reason) } => {
+                if format!("{:x}", Sha256::digest(reason.as_bytes())) != hold_sha256 {
+                    return Err(io::Error::other("the hold changed; list again"));
+                }
+            }
+            Status::Queued { hold: None } => {
+                return Err(io::Error::other(
+                    "the message is no longer held; nothing was discarded",
+                ));
+            }
+            Status::Sending => {
+                return Err(io::Error::other(
+                    "the message is being sent; nothing was discarded",
+                ));
+            }
+            Status::Accepted | Status::Acknowledged => {
+                return Err(io::Error::other(
+                    "the message was already delivered; nothing was discarded",
+                ));
+            }
+            Status::Failed { .. } => {
+                return Err(io::Error::other(
+                    "the message is already settled; nothing was discarded",
+                ));
+            }
+            Status::Uncertain => {
+                return Err(io::Error::other(
+                    "the message is uncertain; it may have arrived",
+                ));
+            }
+        }
+        #[cfg(test)]
+        wait_if_discard_paused(&self.path);
+        let item = next
+            .messages
+            .iter_mut()
+            .find(|item| item.id == message)
+            .unwrap();
+        item.status = Status::Failed {
+            reason: DISCARDED.to_owned(),
+        };
+        next.counters.failed += 1;
+        self.trim_history(&mut next);
+        let uncertain = self.save(&next)?;
+        self.state = next;
+        Ok(uncertain.map(|source| {
+            format!(
+                "native delivery: the message was discarded, but the state file's durability is uncertain ({source})"
+            )
+        }))
     }
 
     /// Rows held because their launch is gone can never be adopted or sent.

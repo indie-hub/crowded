@@ -8,6 +8,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- `crowded discard ROOM ID --hash HASH --hold-sha256 SHA256` ends one held native message without sending it. The id, hash and hold digest come from `crowded held` and are checked against the row's current state, so a stale list is refused with a reason. The row becomes failed with "discarded by the operator; not resent", frees its capacity slot and is never sent again. An uncertain message cannot be discarded: it may already have arrived.
 - `crowded held [ROOM]` lists native mail that is held or uncertain, with its room, id, status, hold reason, age and hash, as JSON. It never includes the message text. The list is a snapshot as of the router's last outbox reply; normally about 100 ms old, but a slow outbox pass can make it older. It returns at most 200 rows and 1 MiB, reporting `total` and `truncated` when a bound stops the list; a single row larger than the budget is an explicit error.
 
 ### Fixed

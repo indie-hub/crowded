@@ -517,6 +517,17 @@ The list is a snapshot as of the router's last outbox reply: normally about
 100 ms old, but a slow outbox pass can make it older. There is no hard bound.
 It never includes the message text.
 
+Discard one held message without sending it, using the id, hash and hold
+digest from that list:
+
+```console
+"$CROWDED_BIN" discard 2 3f2a... --hash 9c1b... --hold-sha256 7d4e...
+```
+
+The row becomes failed with "discarded by the operator; not resent" and is
+never sent again. A stale list is refused: re-list and use the fresh values.
+
+
 Rooms that set `allow_control = true` can be restarted with a fresh or resumed
 context, model, or effort:
 

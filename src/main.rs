@@ -40,6 +40,7 @@ Subcommands:
   session-report Report the room's session id from a hook
   roster     List rooms and their status
   held       List held native mail [ROOM]
+  discard    Discard one held native message
   check      Run pre-flight checks
   init       Initialize a new project
   mcp        Manage shared MCP servers
@@ -69,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("session-report") => doorbell::session_report_command(),
         Some("roster") => doorbell::roster_command(),
         Some("held") => doorbell::held_command(),
+        Some("discard") => doorbell::discard_command(),
         Some("check") => checker::command(),
         Some("init") => initializer::command(),
         Some("mcp") => mcp_cli::command(),

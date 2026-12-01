@@ -296,6 +296,31 @@ fn listener_loop(
                             Err(error) => Some(WireResponse::rejected(error)),
                         }
                     }
+                    Ok(WireRequest::Discard(request)) => {
+                        match validate_discard(&request, &tokens, &mut recent_by_room) {
+                            Ok(_) => {
+                                let (reply, reply_rx) = mpsc::sync_channel(1);
+                                let event = DoorbellEvent::Discard(DoorbellDiscard {
+                                    room: request.room,
+                                    message: request.message,
+                                    hash: request.hash,
+                                    hold_sha256: request.hold_sha256,
+                                    reply,
+                                });
+                                match events.try_send(event) {
+                                    Ok(()) => match reply_rx.recv_timeout(Duration::from_secs(2)) {
+                                        Ok(response) => Some(response),
+                                        Err(_) => Some(WireResponse::rejected(DISCARD_UNKNOWN)),
+                                    },
+                                    Err(TrySendError::Full(_)) => {
+                                        Some(WireResponse::rejected("Doorbell queue is full"))
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => break,
+                                }
+                            }
+                            Err(error) => Some(WireResponse::rejected(error)),
+                        }
+                    }
                     Err(error) => Some(WireResponse::rejected(error.to_string())),
                 }
                 .unwrap_or_else(|| WireResponse::rejected("Doorbell response timed out"));
@@ -864,6 +889,10 @@ mod tests {
                             id: "id".to_owned(),
                             status: HeldStatus::Held,
                             reason: Some("a reason".to_owned()),
+                            hold_sha256: Some(format!(
+                                "{:x}",
+                                <sha2::Sha256 as sha2::Digest>::digest(b"a reason")
+                            )),
                             age_ms: 5,
                             hash: "a".repeat(64),
                         }],
@@ -890,6 +919,62 @@ mod tests {
         assert_eq!(response["held"]["total"], 1);
         assert_eq!(response["held"]["truncated"], false);
         assert!(response["held"]["rows"][0].get("text").is_none());
+    }
+
+    #[test]
+    fn discard_is_authenticated_and_machine_readable() {
+        let doorbell = Doorbell::start(2).unwrap();
+        let path = doorbell.path().to_owned();
+        let token = doorbell.tokens[0].clone();
+
+        let send = |path: std::path::PathBuf, token: String, id: &'static str| {
+            thread::spawn(move || {
+                let mut stream = UnixStream::connect(path).unwrap();
+                serde_json::to_writer(
+                    &mut stream,
+                    &WireRequest::Discard(DiscardRequest {
+                        token,
+                        id: id.to_owned(),
+                        room: 2,
+                        message: "message-id".to_owned(),
+                        hash: "a".repeat(64),
+                        hold_sha256: "b".repeat(64),
+                    }),
+                )
+                .unwrap();
+                stream.write_all(b"\n").unwrap();
+                stream.flush().unwrap();
+                serde_json::from_reader::<_, WireResponse>(BufReader::new(stream)).unwrap()
+            })
+        };
+
+        let rejected = send(path.clone(), "wrong".to_owned(), "discard-rejected");
+        let response = serde_json::to_value(rejected.join().unwrap()).unwrap();
+        assert_eq!(response["status"], "rejected");
+        assert_eq!(response["error"], "invalid capability");
+
+        let client = send(path, token, "discard-roundtrip");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match doorbell.try_recv() {
+                Ok(DoorbellEvent::Discard(request)) => {
+                    assert_eq!(request.room(), 2);
+                    assert_eq!(request.message(), "message-id");
+                    assert_eq!(request.hash(), "a".repeat(64));
+                    assert_eq!(request.hold_sha256(), "b".repeat(64));
+                    request.reply_discarded();
+                    break;
+                }
+                Ok(_) => panic!("unexpected Doorbell event"),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("discard request did not arrive: {error}"),
+            }
+        }
+        let response = serde_json::to_value(client.join().unwrap()).unwrap();
+        assert_eq!(response["status"], "discarded");
+        assert_eq!(response["ok"], true);
     }
 
     /// A message that reaches the app but is never answered is a delivery,

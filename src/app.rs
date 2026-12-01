@@ -2989,6 +2989,7 @@ pub(crate) fn doorbell_reply(envelope: crate::doorbell::DoorbellEnvelope) -> nat
         native_route::NativeReply::Held(_) => envelope.reply_native("held", id),
         native_route::NativeReply::Uncertain => envelope.reply_native("uncertain", id),
         native_route::NativeReply::Failed(reason) => envelope.reply_failed(reason),
+        native_route::NativeReply::Discarded => envelope.reply_native("discarded", id),
     })
 }
 
@@ -3478,6 +3479,28 @@ where
                         }
                     }
                     None => request.reply_unavailable("native delivery is not running"),
+                }
+                continue;
+            }
+            DoorbellEvent::Discard(request) => {
+                match router.as_mut() {
+                    Some(router) => {
+                        let room = request.room();
+                        let message = request.message().to_owned();
+                        let hash = request.hash().to_owned();
+                        let hold = request.hold_sha256().to_owned();
+                        let reply: native_route::Reply =
+                            Box::new(move |_, outcome| match outcome {
+                                native_route::NativeReply::Discarded => request.reply_discarded(),
+                                native_route::NativeReply::Failed(error) => {
+                                    request.reply_failed(error)
+                                }
+                                _ => request
+                                    .reply_failed("the discard produced an unexpected result"),
+                            });
+                        let _ = router.discard(room, &message, &hash, &hold, reply);
+                    }
+                    None => request.reply_failed("native delivery is not running"),
                 }
                 continue;
             }

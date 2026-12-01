@@ -813,6 +813,66 @@ pub(crate) fn held_command() -> Result<(), Box<dyn std::error::Error>> {
     response.into_result("Doorbell rejected held request")
 }
 
+const DISCARD_USAGE: &str = "usage: crowded discard ROOM ID --hash HASH --hold-sha256 SHA256";
+const DISCARD_HELP: &str = "usage: crowded discard ROOM ID --hash HASH --hold-sha256 SHA256
+
+Discard one held native message without sending it. ID, --hash and
+--hold-sha256 are copied from `crowded held` for that row; they are checked
+against the row's current state, so a stale list is refused with a reason.
+
+The row becomes failed with 'discarded by the operator; not resent', frees its
+capacity slot, and is never sent again.
+
+If the doorbell does not answer within its reply wait, the outcome is unknown:
+run `crowded held` again before retrying.
+";
+
+pub(crate) fn discard_command() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(2).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        print!("{DISCARD_HELP}");
+        return Ok(());
+    }
+    let mut positional = Vec::new();
+    let mut hash = None;
+    let mut hold = None;
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        match argument.as_str() {
+            "--hash" => hash = iter.next(),
+            "--hold-sha256" => hold = iter.next(),
+            other if other.starts_with("--") => return Err(DISCARD_USAGE.into()),
+            other => positional.push(other),
+        }
+    }
+    if positional.len() != 2 {
+        return Err(DISCARD_USAGE.into());
+    }
+    let room: usize = positional[0].parse().map_err(|_| DISCARD_USAGE)?;
+    if room == 0 {
+        return Err(DISCARD_USAGE.into());
+    }
+    let (Some(hash), Some(hold)) = (hash, hold) else {
+        return Err(DISCARD_USAGE.into());
+    };
+    let token = env::var("CROWDED_TOKEN").map_err(|_| "CROWDED_TOKEN is not set")?;
+    let own = env::var("CROWDED_ROOM").unwrap_or_else(|_| "external".to_owned());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let response = send_within(
+        WireRequest::Discard(DiscardRequest {
+            token,
+            id: format!("{own}-discard-{}-{now}", process::id()),
+            room,
+            message: positional[1].to_owned(),
+            hash: hash.to_owned(),
+            hold_sha256: hold.to_owned(),
+        }),
+        CLIENT_DEADLINE,
+    )?;
+    println!("{}", serde_json::to_string(&response)?);
+    response.into_result("Doorbell rejected discard request")
+}
+
 /// Send and control stay successful on a `pending` answer: a warning on
 /// stderr tells the caller not to resend, while `error` still means failure.
 fn pending_advice(response: &WireResponse) -> Option<&'static str> {

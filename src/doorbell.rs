@@ -17,7 +17,7 @@ mod server;
 mod server;
 
 pub(crate) use commands::{
-    control_command, held_command, pulse_command, roster_command, send_command,
+    control_command, discard_command, held_command, pulse_command, roster_command, send_command,
     session_report_command,
 };
 #[cfg(test)]
@@ -56,5 +56,36 @@ pub(crate) fn test_held(
         Err(response
             .error
             .unwrap_or_else(|| "held request rejected".to_owned()))
+    }
+}
+
+/// Test-only: one real `discard` request through the real Unix client.
+#[cfg(all(test, unix))]
+pub(crate) fn test_discard(
+    path: &std::path::Path,
+    token: &str,
+    room: usize,
+    message: &str,
+    hash: &str,
+    hold_sha256: &str,
+) -> Result<String, String> {
+    let response = client_unix::send_to(
+        path,
+        &protocol::WireRequest::Discard(protocol::DiscardRequest {
+            token: token.to_owned(),
+            id: "discard-end-to-end".to_owned(),
+            room,
+            message: message.to_owned(),
+            hash: hash.to_owned(),
+            hold_sha256: hold_sha256.to_owned(),
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    if response.ok {
+        Ok(response.status)
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "discard request rejected".to_owned()))
     }
 }

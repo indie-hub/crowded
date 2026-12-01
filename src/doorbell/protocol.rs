@@ -99,6 +99,7 @@ pub(super) enum WireRequest {
     SessionReport(SessionReportRequest),
     Roster(RosterRequest),
     Held(HeldRequest),
+    Discard(DiscardRequest),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -107,6 +108,16 @@ pub(super) struct HeldRequest {
     pub(super) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) room: Option<usize>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct DiscardRequest {
+    pub(super) token: String,
+    pub(super) id: String,
+    pub(super) room: usize,
+    pub(super) message: String,
+    pub(super) hash: String,
+    pub(super) hold_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -371,6 +382,9 @@ pub(crate) struct HeldRow {
     pub(crate) status: HeldStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    /// sha256 of the exact hold reason; the discard guard compares it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hold_sha256: Option<String>,
     pub(crate) age_ms: u64,
     pub(crate) hash: String,
 }
@@ -487,6 +501,14 @@ pub(crate) struct DoorbellHeld {
     pub(super) reply: SyncSender<WireResponse>,
 }
 
+pub(crate) struct DoorbellDiscard {
+    pub(super) room: usize,
+    pub(super) message: String,
+    pub(super) hash: String,
+    pub(super) hold_sha256: String,
+    pub(super) reply: SyncSender<WireResponse>,
+}
+
 pub(crate) enum DoorbellEvent {
     Message(DoorbellEnvelope),
     Control(DoorbellControl),
@@ -494,6 +516,7 @@ pub(crate) enum DoorbellEvent {
     SessionReport(DoorbellSessionReport),
     Roster(DoorbellRoster),
     Held(DoorbellHeld),
+    Discard(DoorbellDiscard),
 }
 
 /// Reads back what a test envelope was answered with.
@@ -603,6 +626,32 @@ impl DoorbellHeld {
     }
 
     pub(crate) fn reply_unavailable(self, error: impl Into<String>) {
+        let _ = self.reply.send(WireResponse::rejected(error));
+    }
+}
+
+impl DoorbellDiscard {
+    pub(crate) fn room(&self) -> usize {
+        self.room
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    pub(crate) fn hold_sha256(&self) -> &str {
+        &self.hold_sha256
+    }
+
+    pub(crate) fn reply_discarded(self) {
+        let _ = self.reply.send(WireResponse::accepted("discarded", None));
+    }
+
+    pub(crate) fn reply_failed(self, error: impl Into<String>) {
         let _ = self.reply.send(WireResponse::rejected(error));
     }
 }
@@ -796,6 +845,35 @@ pub(super) fn validate_held(
     let from = validate_identity(&request.token, &request.id, "held", tokens)?;
     record_rate(from, recent_by_room)?;
     Ok(from)
+}
+
+/// Why a discard whose reply wait expired cannot say whether it ran.
+pub(super) const DISCARD_UNKNOWN: &str =
+    "the discard outcome is unknown; run crowded held again before retrying";
+
+pub(super) fn validate_discard(
+    request: &DiscardRequest,
+    tokens: &[String],
+    recent_by_room: &mut [VecDeque<Instant>],
+) -> Result<usize, String> {
+    let from = validate_identity(&request.token, &request.id, "discard", tokens)?;
+    if request.room == 0 {
+        return Err("discard room must be 1 or greater".to_owned());
+    }
+    if request.message.is_empty() || request.message.len() > MAX_ID_BYTES {
+        return Err(format!(
+            "discard message id must contain 1..={MAX_ID_BYTES} bytes"
+        ));
+    }
+    if !is_sha256(&request.hash) || !is_sha256(&request.hold_sha256) {
+        return Err("discard hash and hold_sha256 must be 64 hex characters".to_owned());
+    }
+    record_rate(from, recent_by_room)?;
+    Ok(from)
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(super) fn validate_label(name: &str, value: Option<&str>) -> Result<(), String> {

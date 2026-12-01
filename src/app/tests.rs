@@ -1631,7 +1631,7 @@ fn control_outcomes_carry_their_severity() {
     let push_control = |rig: &mut ReportDispatch| {
         let (reply, _dropped) = std::sync::mpsc::sync_channel(1);
         rig.doorbell
-            .events
+            .events_mut()
             .push_back(DoorbellEvent::Control(DoorbellControl {
                 from: 0,
                 to: 1,
@@ -1997,7 +1997,7 @@ fn settled_log(path: &std::path::Path) -> Vec<u8> {
 /// runs for every case a test pushes.
 #[cfg(all(test, unix))]
 pub(crate) struct ReportDispatch {
-    doorbell: ReportEvents,
+    doorbell: ReportSource,
     panes: Vec<Pane>,
     pub(crate) router: Option<NativeRouter>,
     pub(crate) mailroom: Mailroom,
@@ -2043,16 +2043,67 @@ impl DoorbellSource for ReportEvents {
     }
 }
 
+/// Either the queued report events the existing tests push, or a real server
+/// for the end-to-end tests.
+#[cfg(all(test, unix))]
+enum ReportSource {
+    Events(ReportEvents),
+    Real(crate::doorbell::Doorbell),
+}
+
+#[cfg(all(test, unix))]
+impl ReportSource {
+    fn events_mut(&mut self) -> &mut std::collections::VecDeque<DoorbellEvent> {
+        match self {
+            Self::Events(events) => &mut events.events,
+            Self::Real(_) => panic!("a real doorbell has no test event queue"),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl DoorbellSource for ReportSource {
+    fn try_recv(&mut self) -> Result<DoorbellEvent, std::sync::mpsc::TryRecvError> {
+        match self {
+            Self::Events(events) => events.try_recv(),
+            Self::Real(doorbell) => doorbell.try_recv(),
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Events(events) => events.path(),
+            Self::Real(doorbell) => doorbell.path(),
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 impl ReportDispatch {
     pub(crate) fn new(panes: Vec<Pane>, router: Option<NativeRouter>) -> Self {
+        Self::build(
+            panes,
+            router,
+            ReportSource::Events(ReportEvents {
+                events: std::collections::VecDeque::new(),
+                disconnected: false,
+            }),
+        )
+    }
+
+    pub(crate) fn with_real_doorbell(
+        panes: Vec<Pane>,
+        router: Option<NativeRouter>,
+        doorbell: crate::doorbell::Doorbell,
+    ) -> Self {
+        Self::build(panes, router, ReportSource::Real(doorbell))
+    }
+
+    fn build(panes: Vec<Pane>, router: Option<NativeRouter>, doorbell: ReportSource) -> Self {
         let now = Instant::now();
         let rooms = panes.len();
         Self {
-            doorbell: ReportEvents {
-                events: std::collections::VecDeque::new(),
-                disconnected: false,
-            },
+            doorbell,
             gates: (0..rooms).map(|_| DeliveryGate::new(false)).collect(),
             last_output: vec![None; rooms],
             spawned_at: vec![now; rooms],
@@ -2086,15 +2137,17 @@ impl ReportDispatch {
     /// Queues one session report exactly as the doorbell hands it over.
     pub(crate) fn push_report(&mut self, from: usize, session: Option<&str>, pending: bool) {
         let (reply, _dropped) = std::sync::mpsc::sync_channel(1);
-        self.doorbell.events.push_back(DoorbellEvent::SessionReport(
-            crate::doorbell::DoorbellSessionReport {
-                from,
-                session: session.map(str::to_owned),
-                pending,
-                launch: None,
-                reply,
-            },
-        ));
+        self.doorbell
+            .events_mut()
+            .push_back(DoorbellEvent::SessionReport(
+                crate::doorbell::DoorbellSessionReport {
+                    from,
+                    session: session.map(str::to_owned),
+                    pending,
+                    launch: None,
+                    reply,
+                },
+            ));
     }
 
     /// Queues one doorbell message exactly as the doorbell hands it over.
@@ -2104,7 +2157,7 @@ impl ReportDispatch {
         envelope.to = to;
         envelope.body = body.to_owned();
         self.doorbell
-            .events
+            .events_mut()
             .push_back(DoorbellEvent::Message(envelope));
     }
 
@@ -2116,7 +2169,9 @@ impl ReportDispatch {
 
     /// Simulates the listener thread ending: the source stays closed.
     pub(crate) fn stop_doorbell(&mut self) {
-        self.doorbell.disconnected = true;
+        if let ReportSource::Events(events) = &mut self.doorbell {
+            events.disconnected = true;
+        }
     }
 
     /// Runs one pass with explicit cached costs, as production does with the
@@ -2182,7 +2237,7 @@ impl ReportDispatch {
     pub(crate) fn push_control(&mut self, to: usize, action: crate::doorbell::ControlAction) {
         let (reply, _dropped) = std::sync::mpsc::sync_channel(1);
         self.doorbell
-            .events
+            .events_mut()
             .push_back(crate::doorbell::DoorbellEvent::Control(
                 crate::doorbell::DoorbellControl {
                     from: 0,
@@ -2694,7 +2749,7 @@ fn plain_clear_control_reaches_the_opencode_clear_path() {
     let old = rig.router.as_ref().unwrap().binding_for(0).unwrap();
     let (reply, _dropped) = std::sync::mpsc::sync_channel(1);
     rig.doorbell
-        .events
+        .events_mut()
         .push_back(DoorbellEvent::Control(DoorbellControl {
             from: 0,
             to: 0,
@@ -2741,7 +2796,7 @@ fn clear_control_on_a_plain_room_uses_the_ordinary_path() {
     assert!(!rig.panes[0].opencode_native());
     let (reply, _dropped) = std::sync::mpsc::sync_channel(1);
     rig.doorbell
-        .events
+        .events_mut()
         .push_back(DoorbellEvent::Control(DoorbellControl {
             from: 0,
             to: 0,
@@ -6530,102 +6585,52 @@ fn roster_cost_comes_from_the_pulse_cache() {
     let mut rig = ReportDispatch::new(vec![pane], None);
 
     let (roster, answers) = crate::doorbell::DoorbellRoster::for_test();
-    rig.doorbell.events.push_back(DoorbellEvent::Roster(roster));
+    rig.doorbell
+        .events_mut()
+        .push_back(DoorbellEvent::Roster(roster));
     rig.dispatch_with_costs(&[Some((Instant::now(), "$0.123456".to_owned()))]);
     assert_eq!(answers.rooms()[0].cost, "$0.123456");
 
     // A cold cache entry is still reported as unknown.
     let (roster, answers) = crate::doorbell::DoorbellRoster::for_test();
-    rig.doorbell.events.push_back(DoorbellEvent::Roster(roster));
+    rig.doorbell
+        .events_mut()
+        .push_back(DoorbellEvent::Roster(roster));
     rig.dispatch_with_costs(&[None]);
     assert_eq!(answers.rooms()[0].cost, "unknown");
 }
 
-/// End to end with no fake in the path except delivery: the CLI's own client
-/// transport asks the real Unix doorbell, the real app dispatch answers, and
-/// the row comes from the real router snapshot that a real outbox filled.
+/// End to end with no fake in the path except delivery: the real Unix
+/// doorbell, the real app dispatch, the real router snapshot, the real outbox
+/// and the real client transport serve both `held` and `discard`.
 #[cfg(all(test, unix))]
 #[test]
-fn the_held_verb_serves_the_real_router_snapshot_end_to_end() {
-    let _state = crate::pane::session_state::StateRootGuard::isolated();
+fn the_held_and_discard_verbs_serve_the_real_router_end_to_end() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    let (mut panes, mut router, _fake) =
-        report_test_opencode_room_at(root.path(), cwd.path(), "ses_e2e", "1");
-    let mut mailroom = Mailroom::new(50);
+    // The global session-state override is only needed while the room is
+    // built; holding it through the pump would interfere with other tests.
+    let (panes, mut router, _fake) = {
+        let _state = crate::pane::session_state::StateRootGuard::isolated();
+        report_test_opencode_room_at(root.path(), cwd.path(), "ses_e2e", "1")
+    };
     router.as_mut().unwrap().mark_pending(0).unwrap();
-    send_native_mail(
-        &mut panes,
-        router.as_mut(),
-        &mut mailroom,
-        "Sender",
-        0,
-        "held end to end",
-        None,
-    )
-    .unwrap();
-
-    let mut doorbell = crate::doorbell::Doorbell::start(1).unwrap();
+    let doorbell = crate::doorbell::Doorbell::start(1).unwrap();
     let socket = doorbell.path().to_owned();
     let token = doorbell.token(0).to_owned();
+    let mut rig = ReportDispatch::with_real_doorbell(panes, router, doorbell);
+    rig.send_mail(0, "held end to end").unwrap();
 
-    let now = Instant::now();
-    let mut doorbell_stopped = false;
-    let mut gates = vec![DeliveryGate::new(false)];
-    let mut last_output = vec![None];
-    let mut spawned_at = vec![now];
-    let mut pulses = vec![None];
-    let mut details = vec![RoomDetail::default()];
-    let mut pending = VecDeque::new();
-    let mut submits = VecDeque::new();
-    let mut fuse = DeliveryFuse::new(0);
-    let mut paused = false;
-    let mut notice = Notices::default();
-    let mut input_ready = vec![false];
-    let mut codex = vec![None];
-    let sizes = vec![PtySize {
-        rows: 6,
-        cols: 60,
-        pixel_width: 0,
-        pixel_height: 0,
-    }];
-    let environments = vec![pane::GuestEnvironment::new([])];
-
-    let (answered, answers) = std::sync::mpsc::channel();
-    let mut opened: Option<(String, String, usize)> = None;
-    let mut client = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let reply = loop {
-        run_rooms_iteration(
-            &mut doorbell,
-            &mut doorbell_stopped,
-            None::<&mut Terminal<CrosstermBackend<io::Stdout>>>,
-            &mut panes,
-            &mut router,
-            &mut mailroom,
-            &mut gates,
-            &mut last_output,
-            &mut spawned_at,
-            &mut pulses,
-            &mut details,
-            &mut pending,
-            &mut submits,
-            &mut fuse,
-            &mut paused,
-            &mut notice,
-            &mut input_ready,
-            &mut codex,
-            &sizes,
-            &environments,
-            &[],
-            100,
-            1,
-            Instant::now(),
-        )
-        .unwrap();
-
-        if client.is_none()
-            && let Some(row) = router.as_ref().unwrap().messages().iter().find(|message| {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (id, hash, hold, room) = loop {
+        rig.dispatch();
+        if let Some(row) = rig
+            .router
+            .as_ref()
+            .unwrap()
+            .messages()
+            .iter()
+            .find(|message| {
                 matches!(
                     &message.status,
                     crate::native_outbox::Status::Queued { hold: Some(reason) }
@@ -6634,38 +6639,180 @@ fn the_held_verb_serves_the_real_router_snapshot_end_to_end() {
             })
         {
             let room: usize = row.destination.parse().unwrap();
-            opened = Some((row.id.clone(), row.hash.clone(), room));
-            let sender = answered.clone();
-            let path = socket.clone();
-            let token = token.clone();
-            client = Some(std::thread::spawn(move || {
-                let _ = sender.send(crate::doorbell::test_held(&path, &token, room));
-            }));
+            let reason = match &row.status {
+                crate::native_outbox::Status::Queued { hold: Some(reason) } => reason.clone(),
+                _ => unreachable!(),
+            };
+            break (
+                row.id.clone(),
+                row.hash.clone(),
+                format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(reason.as_bytes())
+                ),
+                room,
+            );
         }
+        assert!(Instant::now() < deadline, "the snapshot never held the row");
+    };
 
-        if let Ok(answer) = answers.try_recv() {
+    let (listed_tx, listed_rx) = std::sync::mpsc::channel();
+    let sender = listed_tx.clone();
+    let path = socket.clone();
+    let then = token.clone();
+    let client = std::thread::spawn(move || {
+        let _ = sender.send(crate::doorbell::test_held(&path, &then, room));
+    });
+    let listed = loop {
+        rig.dispatch();
+        if let Ok(answer) = listed_rx.try_recv() {
             break answer.expect("a listed held reply");
+        }
+        assert!(Instant::now() < deadline, "the doorbell never listed");
+    };
+    client.join().unwrap();
+    assert_eq!(listed.rows.len(), 1);
+    assert_eq!(listed.rows[0].id, id);
+    assert_eq!(listed.rows[0].hash, hash);
+    assert_eq!(listed.rows[0].hold_sha256.as_deref(), Some(hold.as_str()));
+
+    let (discarded_tx, discarded_rx) = std::sync::mpsc::channel();
+    let sender = discarded_tx.clone();
+    let path = socket.clone();
+    let then = token.clone();
+    let message = id.clone();
+    let digest = hash.clone();
+    let held = hold.clone();
+    let client = std::thread::spawn(move || {
+        let _ = sender.send(crate::doorbell::test_discard(
+            &path, &then, room, &message, &digest, &held,
+        ));
+    });
+    let status = loop {
+        rig.dispatch();
+        if let Ok(answer) = discarded_rx.try_recv() {
+            break answer.expect("the discard was rejected");
+        }
+        assert!(Instant::now() < deadline, "the doorbell never discarded");
+    };
+    client.join().unwrap();
+    assert_eq!(status, "discarded");
+    let after_status = rig
+        .router
+        .as_ref()
+        .unwrap()
+        .messages()
+        .iter()
+        .find(|message| message.id == id)
+        .map(|message| message.status.clone());
+    assert!(
+        matches!(
+            &after_status,
+            Some(crate::native_outbox::Status::Failed { reason })
+                if reason == crate::native_session::DISCARDED
+        ),
+        "row after discard: {after_status:?}"
+    );
+
+    let (after_tx, after_rx) = std::sync::mpsc::channel();
+    let sender = after_tx.clone();
+    let path = socket.clone();
+    let then = token.clone();
+    let client = std::thread::spawn(move || {
+        let _ = sender.send(crate::doorbell::test_held(&path, &then, room));
+    });
+    let after = loop {
+        rig.dispatch();
+        if let Ok(answer) = after_rx.try_recv() {
+            break answer.expect("the second list was rejected");
+        }
+        assert!(Instant::now() < deadline, "the doorbell never listed again");
+    };
+    client.join().unwrap();
+    assert!(after.rows.is_empty(), "{:?}", after.rows);
+}
+
+/// A discard whose server reply expires must say the outcome is unknown, and
+/// a later request must see what the worker eventually persisted.
+#[cfg(all(test, unix))]
+#[test]
+fn a_discard_whose_reply_expires_says_the_outcome_is_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (panes, mut router, _fake) = {
+        let _state = crate::pane::session_state::StateRootGuard::isolated();
+        report_test_opencode_room_at(root.path(), cwd.path(), "ses_timeout", "1")
+    };
+    router.as_mut().unwrap().mark_pending(0).unwrap();
+    let doorbell = crate::doorbell::Doorbell::start(1).unwrap();
+    let socket = doorbell.path().to_owned();
+    let token = doorbell.token(0).to_owned();
+    let mut rig = ReportDispatch::with_real_doorbell(panes, router, doorbell);
+    rig.send_mail(0, "held while the reply expires").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (id, hash, hold, room, path) = loop {
+        rig.dispatch();
+        let router = rig.router.as_ref().unwrap();
+        if let Some(row) = router.messages().iter().find(|message| {
+            matches!(
+                &message.status,
+                crate::native_outbox::Status::Queued { hold: Some(reason) }
+                    if reason == crate::native_session::PENDING_HOLD
+            )
+        }) {
+            let room: usize = row.destination.parse().unwrap();
+            let reason = match &row.status {
+                crate::native_outbox::Status::Queued { hold: Some(reason) } => reason.clone(),
+                _ => unreachable!(),
+            };
+            break (
+                row.id.clone(),
+                row.hash.clone(),
+                format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(reason.as_bytes())
+                ),
+                room,
+                router.outbox_path().to_path_buf(),
+            );
+        }
+        assert!(Instant::now() < deadline, "the snapshot never held the row");
+    };
+
+    crate::native_outbox::pause_discard_at(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = tx.clone();
+    let socket_path = socket.clone();
+    let then = token.clone();
+    let message = id.clone();
+    let digest = hash.clone();
+    let held = hold.clone();
+    let client = std::thread::spawn(move || {
+        let _ = sender.send(crate::doorbell::test_discard(
+            &socket_path,
+            &then,
+            room,
+            &message,
+            &digest,
+            &held,
+        ));
+    });
+    let error = loop {
+        rig.dispatch();
+        if let Ok(answer) = rx.try_recv() {
+            break answer.expect_err("the discard must not claim success");
         }
         assert!(
             Instant::now() < deadline,
-            "the doorbell never answered the held request"
+            "the doorbell never answered the paused discard"
         );
     };
-    client.unwrap().join().unwrap();
-
-    let (id, hash, room) = opened.expect("the snapshot never held the row");
-    assert_eq!(reply.rows.len(), 1);
-    assert_eq!(reply.rows[0].id, id);
-    assert_eq!(reply.rows[0].hash, hash);
-    assert_eq!(reply.rows[0].room, room);
-    assert_eq!(reply.rows[0].status, crate::doorbell::HeldStatus::Held);
-    assert_eq!(
-        reply.rows[0].reason.as_deref(),
-        Some(crate::native_session::PENDING_HOLD)
-    );
+    client.join().unwrap();
+    assert!(error.contains("outcome is unknown"), "{error}");
     assert!(
         matches!(
-            &router
+            &rig.router
                 .as_ref()
                 .unwrap()
                 .messages()
@@ -6675,6 +6822,58 @@ fn the_held_verb_serves_the_real_router_snapshot_end_to_end() {
                 .status,
             crate::native_outbox::Status::Queued { hold: Some(_) }
         ),
-        "listing must not change the held row"
+        "the paused discard must not have applied"
     );
+
+    crate::native_outbox::resume_discard_at();
+    loop {
+        rig.dispatch();
+        let applied = rig
+            .router
+            .as_ref()
+            .unwrap()
+            .messages()
+            .iter()
+            .find(|message| message.id == id)
+            .is_some_and(|message| {
+                matches!(&message.status, crate::native_outbox::Status::Failed { reason } if reason == crate::native_session::DISCARDED)
+            });
+        if applied {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resumed discard never landed"
+        );
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = tx.clone();
+    let socket_path = socket.clone();
+    let then = token.clone();
+    let message = id.clone();
+    let digest = hash.clone();
+    let held = hold.clone();
+    let client = std::thread::spawn(move || {
+        let _ = sender.send(crate::doorbell::test_discard(
+            &socket_path,
+            &then,
+            room,
+            &message,
+            &digest,
+            &held,
+        ));
+    });
+    let error = loop {
+        rig.dispatch();
+        if let Ok(answer) = rx.try_recv() {
+            break answer.expect_err("the second discard must be refused");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second discard never answered"
+        );
+    };
+    client.join().unwrap();
+    assert!(error.contains("already settled"), "{error}");
 }

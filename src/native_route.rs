@@ -2,6 +2,8 @@
 //! and the OpenCode adapter, and reports each message's status. Nothing here
 //! writes to a terminal: a native room never receives paste.
 
+use sha2::{Digest, Sha256};
+
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -183,6 +185,8 @@ pub(crate) enum NativeReply {
     /// It may have been accepted. It is never resent.
     Uncertain,
     Failed(String),
+    /// The operator discarded this held row; it will never be sent.
+    Discarded,
 }
 
 /// Called once with the mailroom envelope number and the outcome.
@@ -252,6 +256,11 @@ enum Waiting {
     /// release for that room; a SetPending failure has no such waiter.
     Release {
         room: String,
+    },
+    /// A discard command in flight; its reply answers the doorbell caller.
+    Discard {
+        room: String,
+        reply: Reply,
     },
 }
 
@@ -772,6 +781,48 @@ impl NativeRouter {
         // mail in that window; today the same case leaves the lane stuck.
         self.pending_rooms.remove(room);
         Ok(())
+    }
+
+    /// Discards one held row after the operator's guard check. The worker
+    /// rechecks the row's current state; the reply answers the doorbell caller.
+    pub(crate) fn discard(
+        &mut self,
+        room: usize,
+        message: &str,
+        hash: &str,
+        hold_sha256: &str,
+        reply: Reply,
+    ) -> io::Result<()> {
+        let id = self.next_command_id();
+        let command = Command::Discard {
+            room: room.to_string(),
+            message: message.to_owned(),
+            hash: hash.to_owned(),
+            hold_sha256: hold_sha256.to_owned(),
+        };
+        match self.outbox().try_send(id, command) {
+            Ok(()) => {
+                self.waiting.push((
+                    id,
+                    Waiting::Discard {
+                        room: room.to_string(),
+                        reply,
+                    },
+                ));
+                Ok(())
+            }
+            Err(_) => {
+                reply(
+                    0,
+                    NativeReply::Failed(
+                        "the native outbox is busy; nothing was discarded".to_owned(),
+                    ),
+                );
+                Err(io::Error::other(
+                    "the native outbox is busy; nothing was discarded",
+                ))
+            }
+        }
     }
 
     /// Drops a room's binding and holds it with a reason instead of pasting
@@ -1440,6 +1491,16 @@ impl NativeRouter {
                                 }
                             }
                         }
+                        Some(Waiting::Discard { room, reply }) => {
+                            reply(0, NativeReply::Discarded);
+                            notices.push((
+                                format!(
+                                    "native delivery: {} discarded one held message",
+                                    self.names(std::slice::from_ref(&room))
+                                ),
+                                NoticeSeverity::Info,
+                            ));
+                        }
                         Some(Waiting::Enqueue { .. }) | Some(Waiting::Release { .. }) | None => {}
                     }
                     let prior = std::mem::take(&mut self.messages);
@@ -1503,6 +1564,9 @@ impl NativeRouter {
                         notices
                             .push((format!("native delivery: {error}"), NoticeSeverity::Failure));
                     }
+                    Some(Waiting::Discard { reply, .. }) => {
+                        reply(0, NativeReply::Failed(error));
+                    }
                     None => {
                         // No command is waiting for this id: the failure
                         // belongs to the outbox itself, not to a sender.
@@ -1539,6 +1603,12 @@ impl NativeRouter {
         &self.messages
     }
 
+    /// Test-only: the outbox file this router owns, for failure/pause hooks.
+    #[cfg(test)]
+    pub(crate) fn outbox_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// The held and uncertain mail, ready for `crowded held`: actionable rows
     /// first, then oldest, within the row and byte bounds. Reads the cached
     /// snapshot only; it never sends an outbox command or writes anything.
@@ -1551,11 +1621,14 @@ impl NativeRouter {
             if room.is_some_and(|room| room != destination) {
                 continue;
             }
-            let (status, reason, actionable) = match &message.status {
-                Status::Queued { hold: Some(reason) } => {
-                    (HeldStatus::Held, Some(reason.clone()), reason != STALE_HOLD)
-                }
-                Status::Uncertain => (HeldStatus::Uncertain, None, true),
+            let (status, reason, hold_sha256, actionable) = match &message.status {
+                Status::Queued { hold: Some(reason) } => (
+                    HeldStatus::Held,
+                    Some(reason.clone()),
+                    Some(format!("{:x}", Sha256::digest(reason.as_bytes()))),
+                    reason != STALE_HOLD,
+                ),
+                Status::Uncertain => (HeldStatus::Uncertain, None, None, true),
                 _ => continue,
             };
             matching.push((
@@ -1566,6 +1639,7 @@ impl NativeRouter {
                     id: message.id.clone(),
                     status,
                     reason,
+                    hold_sha256,
                     age_ms: u64::try_from(now_ms.saturating_sub(message.created_ms))
                         .unwrap_or(u64::MAX),
                     hash: message.hash.clone(),
@@ -4673,6 +4747,15 @@ mod tests {
         assert_eq!(reply.rows[1].reason.as_deref(), Some(PENDING_HOLD));
         assert_eq!(reply.rows[2].reason.as_deref(), Some(STALE_HOLD));
         assert_eq!(reply.rows[1].room, 1);
+        assert!(reply.rows[0].hold_sha256.is_none());
+        let pending_digest = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(PENDING_HOLD.as_bytes())
+        );
+        assert_eq!(
+            reply.rows[1].hold_sha256.as_deref(),
+            Some(pending_digest.as_str())
+        );
         let json = serde_json::to_string(&reply).unwrap();
         assert!(!json.contains("secret text"), "{json}");
 
@@ -4741,6 +4824,34 @@ mod tests {
             },
         )];
         assert!(router.held_mail(10_000, None).is_err());
+    }
+
+    /// A discard waiter is answered only by its own command id; a stray
+    /// update must not complete it.
+    #[test]
+    fn a_discard_waiter_is_keyed_by_its_command_id() {
+        let root = tempfile::tempdir().unwrap();
+        let mut router = NativeRouter::start(state_path(root.path()), Vec::new()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        router.waiting.push((
+            7,
+            Waiting::Discard {
+                room: "1".to_owned(),
+                reply: Box::new(move |_, outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            },
+        ));
+        assert!(router.take_waiting(8).is_none());
+        assert!(
+            rx.try_recv().is_err(),
+            "a stray id must not answer the discard"
+        );
+        assert!(matches!(
+            router.take_waiting(7),
+            Some(Waiting::Discard { .. })
+        ));
+        assert!(rx.try_recv().is_err(), "taking the waiter must not reply");
     }
 
     /// The budget applies to the serialized `HeldReply` at its exact edge:
