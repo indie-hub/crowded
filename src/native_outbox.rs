@@ -910,7 +910,7 @@ mod tests {
             .unwrap();
         bindings.insert(c.room.clone(), binding("b", 2));
         wait(&mut outbox, &bindings);
-        assert_eq!(outbox.state.messages[1].status, Status::Uncertain);
+        assert_eq!(outbox.state.messages[1].status, Status::Accepted);
     }
 
     #[test]
@@ -2980,6 +2980,127 @@ mod tests {
         assert_eq!(reopened.state.counters.late_corrected, 1);
         assert_eq!(status(&reopened, &id), Status::Accepted);
     }
+
+    #[test]
+    fn cross_launch_completion_keeps_a_definite_result() {
+        struct ResultByText;
+        impl Adapter for ResultByText {
+            fn send(&self, message: Message) -> AdapterResult {
+                match message.text.as_str() {
+                    "accepted" => AdapterResult::Accepted(Some("receipt".into())),
+                    "failed" => AdapterResult::Failed("definitely not sent".into()),
+                    "dropped" => AdapterResult::Dropped("stopped".into()),
+                    _ => AdapterResult::Uncertain,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let rooms = ["a", "b", "c", "d"];
+        let texts = ["accepted", "failed", "dropped", "uncertain"];
+        let old_bindings: HashMap<String, Binding> = rooms
+            .iter()
+            .map(|room| (room.to_string(), binding(room, 1)))
+            .collect();
+        let current_bindings: HashMap<String, Binding> = rooms
+            .iter()
+            .map(|room| {
+                (
+                    room.to_string(),
+                    Binding {
+                        session: "session-2".into(),
+                        ..binding(room, 2)
+                    },
+                )
+            })
+            .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, 8, 8, 4).unwrap();
+        for (room, text) in rooms.iter().zip(texts) {
+            outbox
+                .enqueue(
+                    "source".into(),
+                    old_bindings.get(*room).unwrap().clone(),
+                    text.into(),
+                )
+                .unwrap();
+        }
+        pause_collection_at(&path);
+        outbox
+            .schedule(&old_bindings, false, false, &[], Arc::new(ResultByText))
+            .unwrap();
+        for _ in 0..4 {
+            wait(&mut outbox, &old_bindings);
+        }
+        assert!(
+            outbox
+                .state
+                .messages
+                .iter()
+                .all(|message| message.status == Status::Sending)
+        );
+
+        resume_collection_at(&path);
+        outbox
+            .schedule(&current_bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+
+        let by_text = |text: &str| {
+            outbox
+                .state
+                .messages
+                .iter()
+                .find(|message| message.text == text)
+                .unwrap()
+        };
+        assert_eq!(by_text("accepted").status, Status::Accepted);
+        assert_eq!(by_text("accepted").receipt.as_deref(), Some("receipt"));
+        assert_eq!(
+            by_text("failed").status,
+            Status::Failed {
+                reason: "definitely not sent".into()
+            }
+        );
+        assert_eq!(by_text("dropped").status, Status::Uncertain);
+        assert_eq!(by_text("uncertain").status, Status::Uncertain);
+        assert!(
+            outbox
+                .state
+                .messages
+                .iter()
+                .all(|m| old_bindings.get(&m.destination) == Some(&m.binding))
+        );
+        assert_eq!(outbox.state.counters.accepted, 1);
+        assert_eq!(outbox.state.counters.failed, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn same_launch_dropped_stays_retryable_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let binding = binding("a", 1);
+        let bindings = HashMap::from([(binding.room.clone(), binding.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, 2, 2, 1).unwrap();
+        let id = outbox
+            .enqueue("source".into(), binding, "held".into())
+            .unwrap()
+            .id;
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, held))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(hold_of(&mut outbox, &id), Some(CLAUDE_HOLD.to_owned()));
+
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(outbox.state.messages[0].status, Status::Accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }
 
 /// Mail held for an earlier launch never counts toward the live capacity, so
@@ -4070,6 +4191,26 @@ impl Outbox {
         Ok(())
     }
 
+    /// Maps an adapter result to the status it leaves on disk. A cross-launch
+    /// completion keeps its old binding and only a definite result: a hold
+    /// written for a dead launch could never be released.
+    fn completion_status(
+        result: AdapterResult,
+        cross_launch: bool,
+        item: &mut Message,
+    ) -> (Status, bool, bool) {
+        match result {
+            AdapterResult::Accepted(receipt) => {
+                item.receipt = receipt;
+                (Status::Accepted, true, false)
+            }
+            AdapterResult::Failed(reason) => (Status::Failed { reason }, false, true),
+            AdapterResult::Uncertain => (Status::Uncertain, false, false),
+            AdapterResult::Dropped(_reason) if cross_launch => (Status::Uncertain, false, false),
+            AdapterResult::Dropped(reason) => (Status::Queued { hold: Some(reason) }, false, false),
+        }
+    }
+
     pub fn collect(&mut self, bindings: &HashMap<String, Binding>) -> io::Result<()> {
         #[cfg(test)]
         if collection_paused(&self.path) {
@@ -4089,32 +4230,21 @@ impl Outbox {
                 current == &completion.binding
                     || same_launch_placeholder(&completion.binding, current)
             });
-            if !same_launch {
-                item.status = Status::Uncertain;
-            } else {
+            if same_launch {
                 // A completion from this launch's placeholder still describes
                 // this launch: its first report only renamed the session.
                 if let Some(current) = current {
                     item.binding = current.clone();
                 }
-                let (status, accepted, failed) = match completion.result {
-                    AdapterResult::Accepted(receipt) => {
-                        item.receipt = receipt;
-                        (Status::Accepted, true, false)
-                    }
-                    AdapterResult::Dropped(reason) => {
-                        (Status::Queued { hold: Some(reason) }, false, false)
-                    }
-                    AdapterResult::Uncertain => (Status::Uncertain, false, false),
-                    AdapterResult::Failed(reason) => (Status::Failed { reason }, false, true),
-                };
-                item.status = status;
-                if accepted {
-                    next.counters.accepted += 1;
-                }
-                if failed {
-                    next.counters.failed += 1;
-                }
+            }
+            let (status, accepted, failed) =
+                Self::completion_status(completion.result, !same_launch, item);
+            item.status = status;
+            if accepted {
+                next.counters.accepted += 1;
+            }
+            if failed {
+                next.counters.failed += 1;
             }
             self.trim_history(&mut next);
             self.update(next, &completion.id)?;
