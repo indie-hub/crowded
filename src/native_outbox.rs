@@ -2983,9 +2983,26 @@ mod tests {
 
     #[test]
     fn cross_launch_completion_keeps_a_definite_result() {
-        struct ResultByText;
-        impl Adapter for ResultByText {
+        struct SlowAdapter {
+            started: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+            release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl Adapter for SlowAdapter {
             fn send(&self, message: Message) -> AdapterResult {
+                {
+                    let (lock, cv) = &*self.started;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                }
+                {
+                    let (lock, cv) = &*self.release;
+                    let mut gate = lock.lock().unwrap();
+                    while !*gate {
+                        gate = cv.wait(gate).unwrap();
+                    }
+                }
                 match message.text.as_str() {
                     "accepted" => AdapterResult::Accepted(Some("receipt".into())),
                     "failed" => AdapterResult::Failed("definitely not sent".into()),
@@ -3015,7 +3032,12 @@ mod tests {
                 )
             })
             .collect();
-        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let adapter: Arc<dyn Adapter> = Arc::new(SlowAdapter {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
         let mut outbox = Outbox::open(&path, 8, 8, 4).unwrap();
         for (room, text) in rooms.iter().zip(texts) {
             outbox
@@ -3026,25 +3048,63 @@ mod tests {
                 )
                 .unwrap();
         }
-        pause_collection_at(&path);
         outbox
-            .schedule(&old_bindings, false, false, &[], Arc::new(ResultByText))
+            .schedule(&old_bindings, false, false, &[], Arc::clone(&adapter))
             .unwrap();
-        for _ in 0..4 {
-            wait(&mut outbox, &old_bindings);
+
+        // All four workers block in send before the launch changes.
+        {
+            let (lock, cv) = &*started;
+            let mut count = lock.lock().unwrap();
+            while *count < 4 {
+                let (next, timeout) = cv.wait_timeout(count, Duration::from_secs(10)).unwrap();
+                count = next;
+                assert!(!timeout.timed_out(), "adapter workers did not all start");
+            }
+            assert_eq!(*count, 4, "four distinct workers started");
+        }
+        {
+            let (lock, cv) = &*release;
+            let mut gate = lock.lock().unwrap();
+            *gate = true;
+            cv.notify_all();
+        }
+
+        // Hold the completions locally: collection must happen only after all
+        // four distinct completions are in the channel under the new binding.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut completions = Vec::new();
+        while completions.len() < 4 {
+            match outbox.rx.try_recv() {
+                Ok(completion) => {
+                    assert!(
+                        completions
+                            .iter()
+                            .all(|seen: &Completion| seen.id != completion.id),
+                        "completions must be distinct"
+                    );
+                    completions.push(completion);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "completions did not arrive"
+                    );
+                    thread::yield_now();
+                }
+                Err(error) => panic!("completion channel closed: {error}"),
+            }
         }
         assert!(
-            outbox
-                .state
-                .messages
+            completions
                 .iter()
-                .all(|message| message.status == Status::Sending)
+                .all(|c| old_bindings.get(&c.binding.room) == Some(&c.binding)),
+            "completions carry the old launch binding"
         );
-
-        resume_collection_at(&path);
-        outbox
-            .schedule(&current_bindings, false, false, &[], fake(&calls, accepted))
-            .unwrap();
+        for completion in completions {
+            outbox.tx.send(completion).unwrap();
+        }
+        outbox.collect(&current_bindings).unwrap();
 
         let by_text = |text: &str| {
             outbox
@@ -3073,7 +3133,7 @@ mod tests {
         );
         assert_eq!(outbox.state.counters.accepted, 1);
         assert_eq!(outbox.state.counters.failed, 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*started.0.lock().unwrap(), 4, "no adapter was called twice");
     }
 
     #[test]
