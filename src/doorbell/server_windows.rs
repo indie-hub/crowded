@@ -411,6 +411,25 @@ fn listener_loop(
                     Err(error) => Some(WireResponse::rejected(error)),
                 }
             }
+            Ok(WireRequest::Held(request)) => {
+                match validate_held(&request, &tokens, &mut recent_by_room) {
+                    Ok(_) => {
+                        let (reply, reply_rx) = mpsc::sync_channel(1);
+                        let event = DoorbellEvent::Held(DoorbellHeld {
+                            room: request.room,
+                            reply,
+                        });
+                        match events.try_send(event) {
+                            Ok(()) => reply_rx.recv_timeout(Duration::from_secs(2)).ok(),
+                            Err(TrySendError::Full(_)) => {
+                                Some(WireResponse::rejected("Doorbell queue is full"))
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
+                        }
+                    }
+                    Err(error) => Some(WireResponse::rejected(error)),
+                }
+            }
             Err(error) => Some(WireResponse::rejected(error.to_string())),
         }
         .unwrap_or_else(|| WireResponse::rejected("Doorbell response timed out"));

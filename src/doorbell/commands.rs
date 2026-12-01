@@ -769,6 +769,36 @@ pub(crate) fn roster_command() -> Result<(), Box<dyn std::error::Error>> {
     response.into_result("Doorbell rejected roster request")
 }
 
+const HELD_USAGE: &str = "usage: crowded held [ROOM]";
+
+pub(crate) fn held_command() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(2);
+    let room = match (args.next(), args.next()) {
+        (None, None) => None,
+        (Some(room), None) => {
+            let room: usize = room.parse().map_err(|_| HELD_USAGE)?;
+            if room == 0 {
+                return Err(HELD_USAGE.into());
+            }
+            Some(room)
+        }
+        _ => return Err(HELD_USAGE.into()),
+    };
+    let token = env::var("CROWDED_TOKEN").map_err(|_| "CROWDED_TOKEN is not set")?;
+    let own = env::var("CROWDED_ROOM").unwrap_or_else(|_| "external".to_owned());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let response = send_within(
+        WireRequest::Held(HeldRequest {
+            token,
+            id: format!("{own}-held-{}-{now}", process::id()),
+            room,
+        }),
+        CLIENT_DEADLINE,
+    )?;
+    println!("{}", serde_json::to_string(&response)?);
+    response.into_result("Doorbell rejected held request")
+}
+
 /// Send and control stay successful on a `pending` answer: a warning on
 /// stderr tells the caller not to resend, while `error` still means failure.
 fn pending_advice(response: &WireResponse) -> Option<&'static str> {

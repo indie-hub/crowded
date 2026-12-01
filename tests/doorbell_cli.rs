@@ -5,7 +5,7 @@
 //! timeout message after it, with the same exit status.
 
 use std::{
-    io::Read,
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -40,6 +40,11 @@ fn silent_listener() -> (tempfile::TempDir, PathBuf, Arc<AtomicBool>) {
 /// exit code and stderr. A watchdog keeps a stalled command from hanging the
 /// suite.
 fn run(arguments: &[&str], socket: &Path) -> (Option<i32>, String) {
+    let (code, _stdout, stderr) = run_full(arguments, socket);
+    (code, stderr)
+}
+
+fn run_full(arguments: &[&str], socket: &Path) -> (Option<i32>, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crowded"));
     for variable in ["CROWDED_ROOM", "CROWDED_BIN", "CROWDED_SOCKET"] {
         command.env_remove(variable);
@@ -63,6 +68,13 @@ fn run(arguments: &[&str], socket: &Path) -> (Option<i32>, String) {
         );
         thread::sleep(Duration::from_millis(20));
     };
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
     let mut stderr = String::new();
     child
         .stderr
@@ -70,7 +82,7 @@ fn run(arguments: &[&str], socket: &Path) -> (Option<i32>, String) {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
-    (status.code(), stderr)
+    (status.code(), stdout, stderr)
 }
 
 #[test]
@@ -111,4 +123,46 @@ fn send_timeout_tells_the_caller_not_to_resend() {
         stderr.trim(),
         "Error: Crowded did not answer within 10 seconds; the request may have been queued, do not resend"
     );
+}
+
+#[test]
+fn held_prints_the_rows_the_doorbell_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["kind"], "held");
+        assert_eq!(request["room"], 2);
+        let answer = serde_json::json!({
+            "ok": true,
+            "status": "listed",
+            "held": {
+                "rows": [{
+                    "room": 2,
+                    "id": "held-id",
+                    "status": "held",
+                    "reason": "session pending after clear",
+                    "age_ms": 7,
+                    "hash": "a".repeat(64),
+                }],
+                "total": 1,
+                "truncated": false,
+            },
+        });
+        stream.write_all(format!("{answer}\n").as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let (code, stdout, stderr) = run_full(&["held", "2"], &path);
+    server.join().unwrap();
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(printed["status"], "listed");
+    assert_eq!(printed["held"]["rows"][0]["id"], "held-id");
+    assert_eq!(printed["held"]["rows"][0]["hash"], "a".repeat(64));
+    assert_eq!(printed["held"]["truncated"], false);
 }

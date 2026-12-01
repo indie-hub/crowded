@@ -505,6 +505,18 @@ Send a message to a room:
 "$CROWDED_BIN" send 2 -- 'Please review this change.'
 ```
 
+List native mail that is held or uncertain, with the id and hash needed to
+inspect or discard it:
+
+```console
+"$CROWDED_BIN" held
+"$CROWDED_BIN" held 2
+```
+
+The list is a snapshot as of the router's last outbox reply: normally about
+100 ms old, but a slow outbox pass can make it older. It never includes the
+message text.
+
 Rooms that set `allow_control = true` can be restarted with a fresh or resumed
 context, model, or effort:
 

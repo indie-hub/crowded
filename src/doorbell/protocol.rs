@@ -98,6 +98,15 @@ pub(super) enum WireRequest {
     Pulse(PulseRequest),
     SessionReport(SessionReportRequest),
     Roster(RosterRequest),
+    Held(HeldRequest),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct HeldRequest {
+    pub(super) token: String,
+    pub(super) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) room: Option<usize>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -349,6 +358,36 @@ pub(crate) struct WireResponse {
     pub(super) error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) rooms: Option<Vec<RosterRoom>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) held: Option<HeldReply>,
+}
+
+/// One held native message, as `crowded held` reports it. It never carries the
+/// message text; the hash is what the discard guard checks.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HeldRow {
+    pub(crate) room: usize,
+    pub(crate) id: String,
+    pub(crate) status: HeldStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    pub(crate) age_ms: u64,
+    pub(crate) hash: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HeldStatus {
+    Held,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HeldReply {
+    pub(crate) rows: Vec<HeldRow>,
+    /// Matching rows before any cap.
+    pub(crate) total: usize,
+    pub(crate) truncated: bool,
 }
 
 impl WireResponse {
@@ -359,6 +398,7 @@ impl WireResponse {
             envelope_id,
             error: None,
             rooms: None,
+            held: None,
         }
     }
 
@@ -369,6 +409,18 @@ impl WireResponse {
             envelope_id: None,
             error: None,
             rooms: Some(rooms),
+            held: None,
+        }
+    }
+
+    pub(super) fn held(reply: HeldReply) -> Self {
+        Self {
+            ok: true,
+            status: "listed".to_owned(),
+            envelope_id: None,
+            error: None,
+            rooms: None,
+            held: Some(reply),
         }
     }
 
@@ -379,6 +431,7 @@ impl WireResponse {
             envelope_id: None,
             error: Some(error.into()),
             rooms: None,
+            held: None,
         }
     }
 }
@@ -429,12 +482,18 @@ pub(crate) struct DoorbellRoster {
     pub(super) reply: SyncSender<WireResponse>,
 }
 
+pub(crate) struct DoorbellHeld {
+    pub(super) room: Option<usize>,
+    pub(super) reply: SyncSender<WireResponse>,
+}
+
 pub(crate) enum DoorbellEvent {
     Message(DoorbellEnvelope),
     Control(DoorbellControl),
     Pulse(DoorbellPulse),
     SessionReport(DoorbellSessionReport),
     Roster(DoorbellRoster),
+    Held(DoorbellHeld),
 }
 
 /// Reads back what a test envelope was answered with.
@@ -531,6 +590,20 @@ impl DoorbellSessionReport {
 impl DoorbellRoster {
     pub(crate) fn reply(&self, rooms: Vec<RosterRoom>) {
         let _ = self.reply.send(WireResponse::roster(rooms));
+    }
+}
+
+impl DoorbellHeld {
+    pub(crate) fn room(&self) -> Option<usize> {
+        self.room
+    }
+
+    pub(crate) fn reply(self, reply: HeldReply) {
+        let _ = self.reply.send(WireResponse::held(reply));
+    }
+
+    pub(crate) fn reply_unavailable(self, error: impl Into<String>) {
+        let _ = self.reply.send(WireResponse::rejected(error));
     }
 }
 
@@ -711,6 +784,16 @@ pub(super) fn validate_roster(
     recent_by_room: &mut [VecDeque<Instant>],
 ) -> Result<usize, String> {
     let from = validate_identity(&request.token, &request.id, "roster", tokens)?;
+    record_rate(from, recent_by_room)?;
+    Ok(from)
+}
+
+pub(super) fn validate_held(
+    request: &HeldRequest,
+    tokens: &[String],
+    recent_by_room: &mut [VecDeque<Instant>],
+) -> Result<usize, String> {
+    let from = validate_identity(&request.token, &request.id, "held", tokens)?;
     record_rate(from, recent_by_room)?;
     Ok(from)
 }

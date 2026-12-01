@@ -3469,6 +3469,18 @@ where
                 );
                 continue;
             }
+            DoorbellEvent::Held(request) => {
+                match router.as_ref() {
+                    Some(router) => {
+                        match router.held_mail(native_route::now_ms(), request.room()) {
+                            Ok(reply) => request.reply(reply),
+                            Err(error) => request.reply_unavailable(error),
+                        }
+                    }
+                    None => request.reply_unavailable("native delivery is not running"),
+                }
+                continue;
+            }
             DoorbellEvent::Pulse(pulse) => {
                 if pulse.detail.as_ref().is_none_or(|events| events.is_empty()) {
                     delivery_gates[pulse.from].observe_pulse(pulse.state, input_ready[pulse.from]);

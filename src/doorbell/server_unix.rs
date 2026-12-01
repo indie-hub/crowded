@@ -270,6 +270,25 @@ fn listener_loop(
                             Err(error) => Some(WireResponse::rejected(error)),
                         }
                     }
+                    Ok(WireRequest::Held(request)) => {
+                        match validate_held(&request, &tokens, &mut recent_by_room) {
+                            Ok(_) => {
+                                let (reply, reply_rx) = mpsc::sync_channel(1);
+                                let event = DoorbellEvent::Held(DoorbellHeld {
+                                    room: request.room,
+                                    reply,
+                                });
+                                match events.try_send(event) {
+                                    Ok(()) => reply_rx.recv_timeout(Duration::from_secs(2)).ok(),
+                                    Err(TrySendError::Full(_)) => {
+                                        Some(WireResponse::rejected("Doorbell queue is full"))
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => break,
+                                }
+                            }
+                            Err(error) => Some(WireResponse::rejected(error)),
+                        }
+                    }
                     Err(error) => Some(WireResponse::rejected(error.to_string())),
                 }
                 .unwrap_or_else(|| WireResponse::rejected("Doorbell response timed out"));
@@ -782,6 +801,88 @@ mod tests {
         assert_eq!(response["rooms"][0]["vendor"], "openai");
         assert_eq!(response["rooms"][0]["state"], "ready");
         assert_eq!(response["rooms"][0]["headroom"], true);
+    }
+
+    #[test]
+    fn held_is_authenticated_and_machine_readable() {
+        let doorbell = Doorbell::start(2).unwrap();
+        let path = doorbell.path().to_owned();
+        let token = doorbell.tokens[0].clone();
+
+        let rejected = thread::spawn({
+            let path = path.clone();
+            move || {
+                let mut stream = UnixStream::connect(path).unwrap();
+                serde_json::to_writer(
+                    &mut stream,
+                    &WireRequest::Held(HeldRequest {
+                        token: "wrong".to_owned(),
+                        id: "held-rejected".to_owned(),
+                        room: None,
+                    }),
+                )
+                .unwrap();
+                stream.write_all(b"\n").unwrap();
+                stream.flush().unwrap();
+                serde_json::from_reader::<_, WireResponse>(BufReader::new(stream)).unwrap()
+            }
+        });
+        let response = serde_json::to_value(rejected.join().unwrap()).unwrap();
+        assert_eq!(response["status"], "rejected");
+        assert_eq!(response["error"], "invalid capability");
+
+        let client = thread::spawn(move || {
+            let mut stream = UnixStream::connect(path).unwrap();
+            serde_json::to_writer(
+                &mut stream,
+                &WireRequest::Held(HeldRequest {
+                    token,
+                    id: "held-roundtrip".to_owned(),
+                    room: Some(2),
+                }),
+            )
+            .unwrap();
+            stream.write_all(b"\n").unwrap();
+            stream.flush().unwrap();
+            serde_json::from_reader::<_, WireResponse>(BufReader::new(stream)).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match doorbell.try_recv() {
+                Ok(DoorbellEvent::Held(request)) => {
+                    assert_eq!(request.room(), Some(2));
+                    request.reply(HeldReply {
+                        rows: vec![HeldRow {
+                            room: 2,
+                            id: "id".to_owned(),
+                            status: HeldStatus::Held,
+                            reason: Some("a reason".to_owned()),
+                            age_ms: 5,
+                            hash: "a".repeat(64),
+                        }],
+                        total: 1,
+                        truncated: false,
+                    });
+                    break;
+                }
+                Ok(_) => panic!("unexpected Doorbell event"),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("held request did not arrive: {error}"),
+            }
+        }
+        let response = serde_json::to_value(client.join().unwrap()).unwrap();
+        assert_eq!(response["status"], "listed");
+        assert_eq!(response["held"]["rows"][0]["id"], "id");
+        assert_eq!(response["held"]["rows"][0]["room"], 2);
+        assert_eq!(response["held"]["rows"][0]["status"], "held");
+        assert_eq!(response["held"]["rows"][0]["reason"], "a reason");
+        assert_eq!(response["held"]["rows"][0]["age_ms"], 5);
+        assert_eq!(response["held"]["rows"][0]["hash"], "a".repeat(64));
+        assert_eq!(response["held"]["total"], 1);
+        assert_eq!(response["held"]["truncated"], false);
+        assert!(response["held"]["rows"][0].get("text").is_none());
     }
 
     /// A message that reaches the app but is never answered is a delivery,

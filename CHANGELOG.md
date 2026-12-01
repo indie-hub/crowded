@@ -7,6 +7,9 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- `crowded held [ROOM]` lists native mail that is held or uncertain, with its room, id, status, hold reason, age and hash, as JSON. It never includes the message text. The list is a snapshot as of the router's last outbox reply; normally about 100 ms old, but a slow outbox pass can make it older. It returns at most 200 rows and 1 MiB, reporting `total` and `truncated` when a bound stops the list; a single row larger than the budget is an explicit error.
+
 ### Fixed
 - A live room no longer shows as offline because of a hook report older than 30 seconds. A stale offline sample now loses to an online room whose screen demonstrably accepts delivery; a fresh report, a blocked screen, and a dead process still report offline. An error report is unchanged.
 - The generated OpenCode pulse plugin no longer sends `offline` when it is disposed or when a turn is interrupted with reason `shutdown`. Existing workspaces must run `crowded toolbox resync` and restart OpenCode to pick up the new plugin.

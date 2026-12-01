@@ -12,12 +12,13 @@ use std::{
         mpsc::{Receiver, TryRecvError, TrySendError},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     claude_inbox::{ClaudeInbox, LateReceipt},
     codex_native::{CodexAdapter, Room},
+    doorbell::{HeldReply, HeldRow, HeldStatus},
     mailroom::Mailroom,
     native_launch::Reaped,
     native_outbox::{
@@ -36,6 +37,10 @@ use crate::{
 const OUTBOX_CAPACITY: usize = 200;
 const OUTBOX_HISTORY: usize = 100;
 const MAX_IN_FLIGHT: usize = 4;
+/// Rows `crowded held` reports at most in one reply.
+const MAX_HELD_ROWS: usize = 200;
+/// Serialized-row budget, below the doorbell frame so the envelope fits too.
+const HELD_REPLY_BUDGET: usize = 1024 * 1024;
 const SCHEDULE_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a caller waits for a message to leave the queue before being told
 /// it is only saved. The wait is spent in the event loop's own ticks. The
@@ -1527,6 +1532,71 @@ impl NativeRouter {
             .join(", ")
     }
 
+    /// The held and uncertain mail, ready for `crowded held`: actionable rows
+    /// first, then oldest, within the row and byte bounds. Reads the cached
+    /// snapshot only; it never sends an outbox command or writes anything.
+    pub(crate) fn held_mail(&self, now_ms: u128, room: Option<usize>) -> Result<HeldReply, String> {
+        let mut matching = Vec::new();
+        for message in &self.messages {
+            let Some(destination) = message.destination.parse::<usize>().ok() else {
+                continue;
+            };
+            if room.is_some_and(|room| room != destination) {
+                continue;
+            }
+            let (status, reason, actionable) = match &message.status {
+                Status::Queued { hold: Some(reason) } => {
+                    (HeldStatus::Held, Some(reason.clone()), reason != STALE_HOLD)
+                }
+                Status::Uncertain => (HeldStatus::Uncertain, None, true),
+                _ => continue,
+            };
+            matching.push((
+                actionable,
+                message.created_ms,
+                HeldRow {
+                    room: destination,
+                    id: message.id.clone(),
+                    status,
+                    reason,
+                    age_ms: u64::try_from(now_ms.saturating_sub(message.created_ms))
+                        .unwrap_or(u64::MAX),
+                    hash: message.hash.clone(),
+                },
+            ));
+        }
+        matching.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.id.cmp(&b.2.id)));
+        let total = matching.len();
+        let mut rows = Vec::new();
+        let mut used = 0usize;
+        for (_, _, row) in matching {
+            let size = serde_json::to_vec(&row)
+                .map_err(|error| format!("held mail could not be serialized: {error}"))?
+                .len()
+                + 1;
+            if rows.is_empty() {
+                // A legacy row saved before the inbox body limit could be
+                // larger than the frame; refuse rather than send a broken list.
+                if size > HELD_REPLY_BUDGET {
+                    return Err("held mail reply would exceed the doorbell frame".to_owned());
+                }
+                used = size;
+                rows.push(row);
+                continue;
+            }
+            if rows.len() >= MAX_HELD_ROWS || used + size > HELD_REPLY_BUDGET {
+                break;
+            }
+            used += size;
+            rows.push(row);
+        }
+        Ok(HeldReply {
+            truncated: total > rows.len(),
+            total,
+            rows,
+        })
+    }
+
     fn status_text(&self, message: &Message) -> String {
         let current = self.bindings.get(&message.destination) == Some(&message.binding);
         match &message.status {
@@ -1651,6 +1721,14 @@ impl NativeRouter {
 /// wording as the snapshots arrive.
 fn held_text(reason: &str) -> String {
     format!("HELD: {reason}")
+}
+
+/// Wall-clock milliseconds for the held-mail age.
+pub(crate) fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -4513,6 +4591,150 @@ mod tests {
     #[test]
     fn settlement_runs_while_fused() {
         settlement_runs_while(false, true);
+    }
+
+    fn held_message(id: &str, room: &str, created_ms: u128, status: Status) -> Message {
+        Message {
+            id: id.to_owned(),
+            source: "Sender".to_owned(),
+            destination: room.to_owned(),
+            binding: Binding {
+                room: room.to_owned(),
+                session: "session".to_owned(),
+                endpoint: "opencode".to_owned(),
+                generation: 1,
+            },
+            text: "secret text".to_owned(),
+            hash: "a".repeat(64),
+            created_ms,
+            sequence: 1,
+            attempts: Vec::new(),
+            receipt: None,
+            status,
+        }
+    }
+
+    /// Held and uncertain rows are listed with their reasons, actionable rows
+    /// first, oldest next; queued, sending and terminal rows are not held.
+    #[test]
+    fn held_mail_lists_held_and_uncertain_actionable_first() {
+        use crate::native_session::PENDING_HOLD;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut router = NativeRouter::start(state_path(root.path()), Vec::new()).unwrap();
+        router.messages = vec![
+            held_message(
+                "stale",
+                "1",
+                100,
+                Status::Queued {
+                    hold: Some(STALE_HOLD.to_owned()),
+                },
+            ),
+            held_message(
+                "pending",
+                "1",
+                300,
+                Status::Queued {
+                    hold: Some(PENDING_HOLD.to_owned()),
+                },
+            ),
+            held_message("uncertain", "2", 200, Status::Uncertain),
+            held_message("sending", "1", 50, Status::Sending),
+            held_message("unheld", "1", 60, Status::Queued { hold: None }),
+            held_message("accepted", "1", 70, Status::Accepted),
+            held_message(
+                "failed",
+                "1",
+                80,
+                Status::Failed {
+                    reason: "x".to_owned(),
+                },
+            ),
+        ];
+
+        let reply = router.held_mail(1_000, None).unwrap();
+        assert_eq!(reply.total, 3);
+        assert!(!reply.truncated);
+        let ids: Vec<&str> = reply.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["uncertain", "pending", "stale"]);
+        assert_eq!(reply.rows[0].status, HeldStatus::Uncertain);
+        assert_eq!(reply.rows[0].age_ms, 800);
+        assert!(reply.rows[0].reason.is_none());
+        assert_eq!(reply.rows[1].reason.as_deref(), Some(PENDING_HOLD));
+        assert_eq!(reply.rows[2].reason.as_deref(), Some(STALE_HOLD));
+        assert_eq!(reply.rows[1].room, 1);
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(!json.contains("secret text"), "{json}");
+
+        // A backwards clock reports zero age, not a panic.
+        assert_eq!(router.held_mail(50, None).unwrap().rows[0].age_ms, 0);
+        // The room filter applies before either bound.
+        let only_room_one = router.held_mail(1_000, Some(1)).unwrap();
+        assert_eq!(only_room_one.total, 2);
+        assert_eq!(only_room_one.rows.len(), 2);
+        assert_eq!(router.held_mail(1_000, Some(9)).unwrap().total, 0);
+    }
+
+    /// Both bounds stop the list: 200 rows, and a serialized budget below the
+    /// doorbell frame; `total` still counts every matching row.
+    #[test]
+    fn held_mail_respects_the_row_and_byte_bounds() {
+        use crate::native_session::PENDING_HOLD;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut router = NativeRouter::start(state_path(root.path()), Vec::new()).unwrap();
+        router.messages = (0..201)
+            .map(|index| {
+                held_message(
+                    &format!("m{index:03}"),
+                    "1",
+                    index as u128 + 1,
+                    Status::Queued {
+                        hold: Some(PENDING_HOLD.to_owned()),
+                    },
+                )
+            })
+            .collect();
+        let reply = router.held_mail(10_000, None).unwrap();
+        assert_eq!(reply.total, 201);
+        assert_eq!(reply.rows.len(), MAX_HELD_ROWS);
+        assert!(reply.truncated);
+
+        let long = "x".repeat(20_000);
+        router.messages = (0..100)
+            .map(|index| {
+                held_message(
+                    &format!("m{index:03}"),
+                    "1",
+                    index as u128 + 1,
+                    Status::Queued {
+                        hold: Some(format!("{PENDING_HOLD} {long}")),
+                    },
+                )
+            })
+            .collect();
+        let reply = router.held_mail(10_000, None).unwrap();
+        assert!(reply.rows.len() < 100, "{}", reply.rows.len());
+        assert!(reply.truncated);
+        let used: usize = reply
+            .rows
+            .iter()
+            .map(|row| serde_json::to_vec(row).unwrap().len() + 1)
+            .sum();
+        assert!(used <= HELD_REPLY_BUDGET, "{used}");
+
+        // A single legacy row larger than the budget is an explicit error,
+        // never a partial list presented as complete.
+        router.messages = vec![held_message(
+            "huge",
+            "1",
+            1,
+            Status::Queued {
+                hold: Some("x".repeat(2 * 1024 * 1024)),
+            },
+        )];
+        assert!(router.held_mail(10_000, None).is_err());
     }
 
     /// A poisoned routing lock means no room ever received the mail, so it
