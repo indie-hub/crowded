@@ -500,6 +500,56 @@ fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf
     safe_plugin_dir(installed, source).map(Some)
 }
 
+/// Events from another vendor's hook schema. Claude and Codex never emit these,
+/// so seeing one means the wrong manifest was selected. Unknown events are
+/// allowed: they may be legitimate additions in a future version.
+const FOREIGN_ONLY_EVENTS: [&str; 7] = [
+    "AfterTool",
+    "BeforeAgent",
+    "AfterAgent",
+    "BeforeModel",
+    "AfterModel",
+    "BeforeTool",
+    "PreCompress",
+];
+
+/// Vendor ids seen in shipped `--agent` flags. An unrecognised value is another
+/// plugin's own syntax, not a vendor marker, and is deliberately left alone.
+const KNOWN_AGENTS: [&str; 11] = [
+    "claude-code",
+    "claude",
+    "codex",
+    "gemini",
+    "qwen",
+    "copilot-cli",
+    "vscode",
+    "opencode",
+    "pi",
+    "kiro",
+    "zcode",
+];
+
+fn foreign_agent(command: &str, is_codex: bool) -> Option<&str> {
+    let mut parts = command.split_whitespace();
+    while let Some(part) = parts.next() {
+        let value = if let Some(value) = part.strip_prefix("--agent=") {
+            value
+        } else if part == "--agent" {
+            parts.next()?
+        } else {
+            continue;
+        };
+        let value = value.trim_matches(|character| character == '"' || character == '\'');
+        if KNOWN_AGENTS.contains(&value) {
+            let own = if is_codex { "codex" } else { "claude-code" };
+            if value != own && !(value == "claude" && !is_codex) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 fn adapted_hooks(
     root: &Path,
     name: &str,
@@ -526,6 +576,27 @@ fn adapted_hooks(
             adapt_hook_commands(handler, plugin_root, &plugin_data, is_codex);
         }
         adapted.insert(event.clone(), handlers);
+    }
+    let vendor = if is_codex { "Codex" } else { "Claude" };
+    for (event, handlers) in &mut adapted {
+        if FOREIGN_ONLY_EVENTS.contains(&event.as_str()) {
+            return Err(invalid_data(format!(
+                "{}: `{event}` is not a {vendor} hook event",
+                hook_path.display()
+            )));
+        }
+        for handler in handlers {
+            let mut commands = Vec::new();
+            collect_hook_commands(handler, &mut commands);
+            for command in commands {
+                if let Some(agent) = foreign_agent(command, is_codex) {
+                    return Err(invalid_data(format!(
+                        "{}: `{event}` targets agent `{agent}`, not {vendor}",
+                        hook_path.display()
+                    )));
+                }
+            }
+        }
     }
     Ok(adapted)
 }
@@ -1182,6 +1253,76 @@ mod tests {
 
         assert!(adapter_plan(&root, "example").is_err());
         assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn claude_hook(root: &Path, name: &str, event: &str, command: &str) {
+        write_json(
+            &root
+                .join(INSTALLS_DIRECTORY)
+                .join(name)
+                .join("plugins/claude-code/hooks/claude-code.json"),
+            &serde_json::json!({
+                "hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}
+            }),
+        );
+    }
+
+    #[test]
+    fn a_foreign_event_is_refused_before_any_write() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+        claude_hook(
+            &root,
+            "example",
+            "BeforeAgent",
+            "node hook.mjs --agent claude-code",
+        );
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(enable_adapters(&root, "example").is_err());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        assert!(!root
+            .join(INSTALLS_DIRECTORY)
+            .join("example/.crowded-adapters.json")
+            .exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_known_foreign_agent_flag_is_refused() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+        claude_hook(
+            &root,
+            "example",
+            "SessionStart",
+            "node hook.mjs --agent gemini",
+        );
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_agent_flag_is_left_alone() {
+        let root = fixture_root();
+        v2_fixture(&root, "example");
+        claude_hook(
+            &root,
+            "example",
+            "SessionStart",
+            "node hook.mjs --agent my-own-tool",
+        );
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let claude = plan
+            .hooks
+            .iter()
+            .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
+            .unwrap();
+        assert!(hook_commands(&claude.entries).join(" ").contains("my-own-tool"));
         fs::remove_dir_all(root).unwrap();
     }
 
