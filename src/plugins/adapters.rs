@@ -29,6 +29,17 @@ use super::{
 pub(super) const ADAPTER_FILE: &str = ".crowded-adapters.json";
 const ADAPTER_VERSION: u32 = 1;
 
+#[derive(Deserialize)]
+struct MarketplaceManifest {
+    plugins: Vec<MarketplaceEntry>,
+}
+
+#[derive(Deserialize)]
+struct MarketplaceEntry {
+    name: String,
+    source: String,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct AdapterState {
     version: u32,
@@ -328,6 +339,39 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
                 manifest.name
             )));
         }
+        // v2 keeps a hookless "bundle" manifest at the root and points to the
+        // real Claude plugin from its marketplace. The root is used only when
+        // there is no marketplace file, so the Gemini hooks/hooks.json fallback
+        // can never be installed as Claude hooks.
+        let claude_root = if target == Path::new(".claude/settings.local.json")
+            && manifest.hooks.is_none()
+        {
+            claude_plugin_root(&installed, name)?
+        } else {
+            None
+        };
+        let plugin_root = claude_root.as_deref().unwrap_or(&installed);
+        let manifest = match &claude_root {
+            Some(selected_root) => {
+                let selected_path = selected_root.join(".claude-plugin/plugin.json");
+                let selected = read_native_manifest(&selected_path)?;
+                if selected.name != name {
+                    return Err(invalid_data(format!(
+                        "{} belongs to plugin `{}`",
+                        selected_path.display(),
+                        selected.name
+                    )));
+                }
+                if selected.hooks.is_none() {
+                    return Err(invalid_data(format!(
+                        "{} declares no hooks",
+                        selected_path.display()
+                    )));
+                }
+                selected
+            }
+            None => manifest,
+        };
         let hook_paths: Vec<&str> = match &manifest.hooks {
             Some(NativeHooks::Single(path)) => vec![path],
             Some(NativeHooks::Multiple(paths)) => paths.iter().map(String::as_str).collect(),
@@ -336,15 +380,16 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
         let mut entries = BTreeMap::new();
         let mut found = false;
         for hook_path in hook_paths {
-            if !installed.join(hook_path).try_exists()? {
+            if !plugin_root.join(hook_path).try_exists()? {
                 continue;
             }
-            let hook_path = safe_plugin_file(&installed, hook_path)?;
+            let hook_path = safe_plugin_file(plugin_root, hook_path)?;
             found = true;
             for (event, handlers) in adapted_hooks(
                 root,
                 name,
                 &hook_path,
+                plugin_root,
                 target == Path::new(".codex/hooks.json"),
             )? {
                 entries
@@ -399,11 +444,68 @@ fn safe_plugin_file(installed: &Path, relative: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// A marketplace `source` is a directory inside the installed plugin. Walk every
+/// component so a symlink in the middle cannot escape the plugin tree.
+fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
+    let relative = Path::new(relative.strip_prefix("./").unwrap_or(relative));
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(invalid_data(
+            "plugin marketplace source must stay inside the plugin",
+        ));
+    }
+    let mut path = installed.to_path_buf();
+    for part in relative.components() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(invalid_data(format!(
+                "{} must be a directory inside the plugin",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
+}
+
+/// The Claude plugin root declared by `.claude-plugin/marketplace.json`. A missing
+/// marketplace means "keep the old root layout"; a present one must name exactly
+/// one matching plugin with a contained source, or planning fails loudly.
+fn claude_plugin_root(installed: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let manifest_path = installed.join(".claude-plugin/marketplace.json");
+    if !manifest_path.try_exists()? {
+        return Ok(None);
+    }
+    let manifest: MarketplaceManifest =
+        serde_json::from_str(&fs::read_to_string(&manifest_path)?).map_err(|error| {
+            invalid_data(format!("invalid {}: {error}", manifest_path.display()))
+        })?;
+    let mut sources = manifest
+        .plugins
+        .iter()
+        .filter(|entry| entry.name == name)
+        .map(|entry| entry.source.as_str());
+    let source = sources
+        .next()
+        .ok_or_else(|| invalid_data(format!("{name} has no matching marketplace entry")))?;
+    if sources.next().is_some() {
+        return Err(invalid_data(format!(
+            "{name} has several matching marketplace entries"
+        )));
+    }
+    safe_plugin_dir(installed, source).map(Some)
+}
+
 fn adapted_hooks(
     root: &Path,
     name: &str,
     hook_path: &Path,
-    windows_command: bool,
+    plugin_root: &Path,
+    is_codex: bool,
 ) -> io::Result<BTreeMap<String, Vec<Value>>> {
     let document: Value = serde_json::from_str(&fs::read_to_string(hook_path)?)
         .map_err(|error| invalid_data(format!("invalid {}: {error}", hook_path.display())))?;
@@ -411,7 +513,6 @@ fn adapted_hooks(
         .get("hooks")
         .and_then(Value::as_object)
         .ok_or_else(|| invalid_data(format!("{} needs a `hooks` object", hook_path.display())))?;
-    let plugin_root = root.join(INSTALLS_DIRECTORY).join(name);
     let plugin_data = root.join(".crowded/plugin-data").join(name);
     let mut adapted = BTreeMap::new();
     for (event, handlers) in hooks {
@@ -422,7 +523,7 @@ fn adapted_hooks(
             ))
         })?;
         for handler in &mut handlers {
-            adapt_hook_commands(handler, &plugin_root, &plugin_data, windows_command);
+            adapt_hook_commands(handler, plugin_root, &plugin_data, is_codex);
         }
         adapted.insert(event.clone(), handlers);
     }
@@ -930,6 +1031,184 @@ mod tests {
         ));
         fs::create_dir_all(root.join(".claude")).unwrap();
         root
+    }
+
+    fn write_json(path: &Path, value: &Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+    }
+
+    fn write_record(installed: &Path, name: &str) {
+        fs::create_dir_all(installed).unwrap();
+        fs::write(
+            installed.join(".crowded-install.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"2.2.4\"\nsource = \"local\"\nrevision = \"fixture\"\nskills = []\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A small v2-shaped plugin: hookless root bundle, a marketplace naming the
+    /// nested Claude plugin, Gemini conventional hooks, and Codex hooks.
+    fn v2_fixture(root: &Path, name: &str) -> PathBuf {
+        let installed = root.join(INSTALLS_DIRECTORY).join(name);
+        write_record(&installed, name);
+        write_json(
+            &installed.join(".claude-plugin/plugin.json"),
+            &serde_json::json!({"name": name, "version": "2.2.4", "skills": "./skills/"}),
+        );
+        write_json(
+            &installed.join(".claude-plugin/marketplace.json"),
+            &serde_json::json!({
+                "name": name,
+                "plugins": [{"name": name, "source": "./plugins/claude-code"}]
+            }),
+        );
+        write_json(
+            &installed.join("hooks/hooks.json"),
+            &serde_json::json!({"hooks": {"PreCompress": [{"hooks": [{
+                "type": "command", "command": "node hooks.js --agent gemini"
+            }]}]}}),
+        );
+        let claude = installed.join("plugins/claude-code");
+        write_json(
+            &claude.join(".claude-plugin/plugin.json"),
+            &serde_json::json!({
+                "name": name, "version": "2.2.4", "hooks": "./hooks/claude-code.json"
+            }),
+        );
+        write_json(
+            &claude.join("hooks/claude-code.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "node \"${CLAUDE_PLUGIN_ROOT}/hook.mjs\" --agent claude-code"
+            }]}]}}),
+        );
+        write_json(
+            &installed.join(".codex-plugin/plugin.json"),
+            &serde_json::json!({
+                "name": name, "version": "2.2.4", "hooks": "./hooks.json"
+            }),
+        );
+        write_json(
+            &installed.join(".codex-plugin/hooks.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "node \"${PLUGIN_ROOT}/hook.mjs\" --agent codex"
+            }]}]}}),
+        );
+        let bundle = claude.join("opencode/plugin.js");
+        fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        fs::write(&bundle, "export default {};\n").unwrap();
+        installed
+    }
+
+    #[test]
+    fn marketplace_entry_becomes_the_claude_plugin_root() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let claude = plan
+            .hooks
+            .iter()
+            .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
+            .unwrap();
+        let commands = hook_commands(&claude.entries).join(" ");
+        assert!(
+            commands.contains(&format!(
+                "{}/plugins/claude-code/hook.mjs",
+                installed.display()
+            )),
+            "{commands}"
+        );
+        assert!(commands.contains("--agent claude-code"), "{commands}");
+        assert!(!commands.contains("gemini"), "{commands}");
+        assert!(claude.entries.keys().all(|event| event == "SessionStart"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_and_escaping_marketplace_sources_are_refused() {
+        for source in ["../outside", "./plugins/../claude-code", "/tmp"] {
+            let root = fixture_root();
+            let installed = v2_fixture(&root, "example");
+            write_json(
+                &installed.join(".claude-plugin/marketplace.json"),
+                &serde_json::json!({
+                    "name": "example",
+                    "plugins": [{"name": "example", "source": source}]
+                }),
+            );
+
+            assert!(adapter_plan(&root, "example").is_err(), "{source}");
+            assert!(!root.join(".claude/settings.local.json").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        write_json(
+            &installed.join(".claude-plugin/marketplace.json"),
+            &serde_json::json!({
+                "name": "example",
+                "plugins": [
+                    {"name": "example", "source": "./plugins/claude-code"},
+                    {"name": "example", "source": "./plugins/claude-code"}
+                ]
+            }),
+        );
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_marketplace_source_is_refused() {
+        let root = fixture_root();
+        let installed = v2_fixture(&root, "example");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, installed.join("linked")).unwrap();
+        write_json(
+            &installed.join(".claude-plugin/marketplace.json"),
+            &serde_json::json!({
+                "name": "example",
+                "plugins": [{"name": "example", "source": "./linked"}]
+            }),
+        );
+
+        assert!(adapter_plan(&root, "example").is_err());
+        assert!(!root.join(".claude/settings.local.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_root_without_a_marketplace_keeps_the_conventional_fallback() {
+        let root = fixture_root();
+        let installed = root.join(INSTALLS_DIRECTORY).join("example");
+        write_record(&installed, "example");
+        write_json(
+            &installed.join(".claude-plugin/plugin.json"),
+            &serde_json::json!({"name": "example", "version": "1.0.0"}),
+        );
+        write_json(
+            &installed.join("hooks/hooks.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command", "command": "node hooks.js"
+            }]}]}}),
+        );
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let claude = plan
+            .hooks
+            .iter()
+            .find(|hooks| hooks.path == Path::new(".claude/settings.local.json"))
+            .unwrap();
+        assert!(hook_commands(&claude.entries).join(" ").contains("node hooks.js"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
