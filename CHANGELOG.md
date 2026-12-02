@@ -7,6 +7,14 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+- `crowded init` pins context-mode to `v2.2.4` with adapters for Claude, Codex and OpenCode, runs its MCP server with `context-mode server --agent <id>` for Claude and Codex, and no longer declares `[[opencode_plugin]] package = "context-mode@2.2.4"`, which loaded the tools twice beside the linked plugin.
+
+### Fixed
+- Codex plugin adapters follow `.agents/plugins/marketplace.json` to the real plugin, as Claude already did. context-mode v2 no longer gets six Codex hooks that run `hooks/codex/*.mjs` scripts the tag does not ship. Run `crowded plugin update context-mode` to replace them.
+- Plugin adapters refuse, before writing anything, a hook that runs a script inside the plugin that does not exist.
+- `crowded toolbox remove` and `crowded toolbox resync` no longer restore plugin-adapter hooks that were recorded in the toolbox's original snapshot of `.claude/settings.local.json` or `.codex/hooks.json`. Adapter hooks follow `crowded plugin enable`/`disable` only.
+
 ## [0.53.0] - 2026-12-01
 
 ### Added

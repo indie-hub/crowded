@@ -557,8 +557,11 @@ args = ["mcp"]
 ```
 
 Context Mode v2 ships its own command instead of `npx`. Pin a v2 tag, use the
-binary as the MCP command, and run `crowded plugin update context-mode` after
-changing the ref:
+binary as the MCP command with each client's agent id, and run
+`crowded plugin update context-mode` after changing the ref. The adapters
+install the Claude and Codex hooks from the tag's `plugins/claude-code/` and
+link its OpenCode plugin, which registers the tools itself, so OpenCode needs
+neither an MCP entry nor an `[[opencode_plugin]]` declaration:
 
 ```toml
 [[plugin]]
@@ -570,7 +573,14 @@ adapters = true
 [[mcp]]
 name = "context-mode"
 command = "context-mode"
-args = []
+args = ["server", "--agent", "codex"]
+clients = ["codex"]
+
+[[mcp]]
+name = "context-mode-claude"
+command = "context-mode"
+args = ["server", "--agent", "claude-code"]
+clients = ["claude"]
 ```
 
 Manage installed plugins with:

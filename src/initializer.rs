@@ -44,17 +44,15 @@ source = "https://github.com/DietrichGebert/ponytail.git"
 ref = "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846"
 adapters = true
 
-# The v2 git tag ships source-only hooks (the built Claude/Codex manifest lives
-# in the npm package), so Claude and Codex keep the v1 hooks. OpenCode 2 loads
-# 2.2.4 natively from the declaration below.
+# The v2.2.4 tag ships the built plugin under plugins/claude-code/ (with
+# SHA256SUMS). The adapters follow its marketplaces there for the Claude and
+# Codex hooks and link its opencode/plugin.js as the OpenCode plugin, which
+# registers the ctx tools itself.
 [[plugin]]
 name = "context-mode"
 source = "https://github.com/mksglu/context-mode.git"
-ref = "v1.0.169"
+ref = "v2.2.4"
 adapters = true
-
-[[opencode_plugin]]
-package = "context-mode@2.2.4"
 
 # Shared, pinned tools. `npx` caches lightweight runners. Basic Memory and CCC
 # are installed once as user tools because they are persistent services.
@@ -74,11 +72,20 @@ name = "basic-memory"
 command = "basic-memory"
 args = ["mcp", "--project", __BASIC_MEMORY_PROJECT__]
 
+# Context Mode v2 runs its own `context-mode` command and needs the agent id.
+# Codex's context-mode hooks match tools from a server named `context-mode`.
+# OpenCode gets the tools from the linked plugin, so it has no MCP entry.
 [[mcp]]
 name = "context-mode"
-command = "npx"
-args = ["-y", "context-mode@1.0.169"]
-clients = ["claude", "codex"]
+command = "context-mode"
+args = ["server", "--agent", "codex"]
+clients = ["codex"]
+
+[[mcp]]
+name = "context-mode-claude"
+command = "context-mode"
+args = ["server", "--agent", "claude-code"]
+clients = ["claude"]
 
 # Setup commands run once, in order. CCC asks you to choose its embedding model
 # the first time and its local model dependencies can download several GB.
@@ -473,21 +480,34 @@ mod tests {
             Some("96608e078b2d5ea607c5c3b8b5a54d1c1fba6846")
         );
         assert!(ponytail.adapters);
-        assert_eq!(starter.opencode_plugins.len(), 1);
-        assert_eq!(starter.opencode_plugins[0].package, "context-mode@2.2.4");
-        let context_mode = starter
-            .mcp_servers
+        let context_mode_plugin = starter
+            .plugins
             .iter()
-            .find(|server| server.name == "context-mode")
+            .find(|plugin| plugin.name == "context-mode")
             .unwrap();
-        assert_eq!(
-            context_mode.clients,
-            [
+        assert_eq!(context_mode_plugin.reference.as_deref(), Some("v2.2.4"));
+        assert!(context_mode_plugin.adapters);
+        // The linked OpenCode plugin registers the ctx tools; declaring the
+        // package as well would load them twice.
+        assert!(starter.opencode_plugins.is_empty());
+        for (name, agent, client) in [
+            ("context-mode", "codex", crate::config::McpClient::Codex),
+            (
+                "context-mode-claude",
+                "claude-code",
                 crate::config::McpClient::Claude,
-                crate::config::McpClient::Codex
-            ]
-        );
-        assert_eq!(starter.mcp_servers.len(), 4);
+            ),
+        ] {
+            let server = starter
+                .mcp_servers
+                .iter()
+                .find(|server| server.name == name)
+                .unwrap();
+            assert_eq!(server.command.as_deref(), Some("context-mode"));
+            assert_eq!(server.args, ["server", "--agent", agent]);
+            assert_eq!(server.clients, [client]);
+        }
+        assert_eq!(starter.mcp_servers.len(), 5);
         assert_eq!(starter.setup.len(), 6);
         assert!(starter.setup.iter().any(|setup| {
             setup.name == "ccc-install"
