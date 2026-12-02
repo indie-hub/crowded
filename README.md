@@ -556,12 +556,15 @@ command = "basic-memory"
 args = ["mcp"]
 ```
 
-Context Mode v2 ships its own command instead of `npx`. Pin a v2 tag, use the
-binary as the MCP command with each client's agent id, and run
-`crowded plugin update context-mode` after changing the ref. The adapters
-install the Claude and Codex hooks from the tag's `plugins/claude-code/` and
-link its OpenCode plugin, which registers the tools itself, so OpenCode needs
-neither an MCP entry nor an `[[opencode_plugin]]` declaration:
+For Context Mode v2, pin a v2 tag, run the server of the same version with
+each client's agent id, and run `crowded plugin update context-mode` after
+changing the ref. The adapters install the Claude and Codex hooks from the
+tag's `plugins/claude-code/` and link its OpenCode plugin, which registers the
+tools itself, so OpenCode needs neither an MCP entry nor an
+`[[opencode_plugin]]` declaration. Keep the MCP names: the plugin's hooks only
+recognise tools under `mcp__context_mode__` (Codex) and
+`mcp__plugin_context-mode_context-mode__` (Claude), and its `ctx_execute`
+security check runs in those hooks:
 
 ```toml
 [[plugin]]
@@ -572,16 +575,19 @@ adapters = true
 
 [[mcp]]
 name = "context-mode"
-command = "context-mode"
-args = ["server", "--agent", "codex"]
+command = "npx"
+args = ["-y", "context-mode@2.2.4", "server", "--agent", "codex"]
 clients = ["codex"]
 
 [[mcp]]
-name = "context-mode-claude"
-command = "context-mode"
-args = ["server", "--agent", "claude-code"]
+name = "plugin_context-mode_context-mode"
+command = "npx"
+args = ["-y", "context-mode@2.2.4", "server", "--agent", "claude-code"]
 clients = ["claude"]
 ```
+
+A globally installed `context-mode` 2.2.4 binary also works: use
+`command = "context-mode"` and drop `-y` and the package from `args`.
 
 Manage installed plugins with:
 

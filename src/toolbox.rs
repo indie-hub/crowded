@@ -880,11 +880,20 @@ fn owned_hook_entries(file: &ManagedFile) -> io::Result<Vec<(String, Value)>> {
 /// `.crowded/plugins/` directory.
 fn is_plugin_adapter_command(command: &str) -> bool {
     let command = normalize_separators(command);
-    command
-        .strip_prefix("CLAUDE_PLUGIN_ROOT='")
-        .or_else(|| command.strip_prefix("$env:CLAUDE_PLUGIN_ROOT='"))
-        .and_then(|rest| rest.split_once('\''))
-        .is_some_and(|(root, _)| root.contains("/.crowded/plugins/"))
+    // The quoted root runs up to the next variable of the prefix. Quoting
+    // escapes an apostrophe inside it ('"'"' or ''), so the whole segment is
+    // checked rather than the text up to the first quote.
+    [
+        ("CLAUDE_PLUGIN_ROOT='", "' PLUGIN_ROOT='"),
+        ("$env:CLAUDE_PLUGIN_ROOT='", "'; $env:PLUGIN_ROOT='"),
+    ]
+    .into_iter()
+    .any(|(start, end)| {
+        command
+            .strip_prefix(start)
+            .and_then(|rest| rest.split_once(end))
+            .is_some_and(|(root, _)| root.contains("/.crowded/plugins/"))
+    })
 }
 
 fn collect_handler_commands<'a>(value: &'a Value, commands: &mut Vec<&'a str>) {
@@ -3309,6 +3318,19 @@ export const CrowdedPulse = async () => {
             .as_array()
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn adapter_commands_are_detected_with_quoted_roots_and_powershell() {
+        let posix = "CLAUDE_PLUGIN_ROOT='/home/o'\"'\"'brien/p/.crowded/plugins/x' PLUGIN_ROOT='/home/o'\"'\"'brien/p/.crowded/plugins/x' CLAUDE_PLUGIN_DATA='d' PLUGIN_DATA='d' node hook.mjs";
+        assert!(is_plugin_adapter_command(posix));
+        let windows = "$env:CLAUDE_PLUGIN_ROOT='C:\\Users\\O''Brien\\p\\.crowded\\plugins\\x'; $env:PLUGIN_ROOT='C:\\Users\\O''Brien\\p\\.crowded\\plugins\\x'; $env:CLAUDE_PLUGIN_DATA='d'; $env:PLUGIN_DATA='d'; node hook.mjs";
+        assert!(is_plugin_adapter_command(windows));
+        let elsewhere = "CLAUDE_PLUGIN_ROOT='/home/o'\"'\"'brien/plugins/x' PLUGIN_ROOT='/home/o'\"'\"'brien/plugins/x' node hook.mjs";
+        assert!(!is_plugin_adapter_command(elsewhere));
+        assert!(!is_plugin_adapter_command(
+            "echo CLAUDE_PLUGIN_ROOT='/p/.crowded/plugins/x' PLUGIN_ROOT='x'"
+        ));
     }
 
     #[test]

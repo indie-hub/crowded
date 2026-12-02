@@ -651,6 +651,8 @@ fn adapted_hooks(
                         hook_path.display()
                     )));
                 }
+                // Only `command` is checked: `commandWindows` runs the same
+                // script through `$env:` variables, not the expanded root.
                 if let Some(script) = missing_plugin_script(command, plugin_root)? {
                     return Err(invalid_data(format!(
                         "{}: `{event}` runs {}, which the plugin does not ship",

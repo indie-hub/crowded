@@ -8,7 +8,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Changed
-- `crowded init` pins context-mode to `v2.2.4` with adapters for Claude, Codex and OpenCode, runs its MCP server with `context-mode server --agent <id>` for Claude and Codex, and no longer declares `[[opencode_plugin]] package = "context-mode@2.2.4"`, which loaded the tools twice beside the linked plugin.
+- `crowded init` pins context-mode to `v2.2.4` with adapters for Claude, Codex and OpenCode, runs its MCP server pinned to the same version with `npx -y context-mode@2.2.4 server --agent <id>` for Claude and Codex under the names their hooks recognise (`context-mode` for Codex, `plugin_context-mode_context-mode` for Claude, so the `ctx_execute` security hook fires), and no longer declares `[[opencode_plugin]] package = "context-mode@2.2.4"`, which loaded the tools twice beside the linked plugin.
 
 ### Fixed
 - Codex plugin adapters follow `.agents/plugins/marketplace.json` to the real plugin, as Claude already did. context-mode v2 no longer gets six Codex hooks that run `hooks/codex/*.mjs` scripts the tag does not ship. Run `crowded plugin update context-mode` to replace them.

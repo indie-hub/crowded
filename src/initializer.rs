@@ -72,19 +72,21 @@ name = "basic-memory"
 command = "basic-memory"
 args = ["mcp", "--project", __BASIC_MEMORY_PROJECT__]
 
-# Context Mode v2 runs its own `context-mode` command and needs the agent id.
-# Codex's context-mode hooks match tools from a server named `context-mode`.
+# Context Mode v2's server needs the agent id, pinned to the plugin's tag.
+# Each name must match the tool prefix its hooks check (Codex:
+# mcp__context_mode__, Claude: mcp__plugin_context-mode_context-mode__), or
+# the hooks, including the ctx_execute security check, never fire.
 # OpenCode gets the tools from the linked plugin, so it has no MCP entry.
 [[mcp]]
 name = "context-mode"
-command = "context-mode"
-args = ["server", "--agent", "codex"]
+command = "npx"
+args = ["-y", "context-mode@2.2.4", "server", "--agent", "codex"]
 clients = ["codex"]
 
 [[mcp]]
-name = "context-mode-claude"
-command = "context-mode"
-args = ["server", "--agent", "claude-code"]
+name = "plugin_context-mode_context-mode"
+command = "npx"
+args = ["-y", "context-mode@2.2.4", "server", "--agent", "claude-code"]
 clients = ["claude"]
 
 # Setup commands run once, in order. CCC asks you to choose its embedding model
@@ -490,10 +492,12 @@ mod tests {
         // The linked OpenCode plugin registers the ctx tools; declaring the
         // package as well would load them twice.
         assert!(starter.opencode_plugins.is_empty());
+        // The names match the tool prefixes the plugin's Codex and Claude
+        // hooks check; the server is pinned to the plugin's tag.
         for (name, agent, client) in [
             ("context-mode", "codex", crate::config::McpClient::Codex),
             (
-                "context-mode-claude",
+                "plugin_context-mode_context-mode",
                 "claude-code",
                 crate::config::McpClient::Claude,
             ),
@@ -503,10 +507,17 @@ mod tests {
                 .iter()
                 .find(|server| server.name == name)
                 .unwrap();
-            assert_eq!(server.command.as_deref(), Some("context-mode"));
-            assert_eq!(server.args, ["server", "--agent", agent]);
+            assert_eq!(server.command.as_deref(), Some("npx"));
+            assert_eq!(
+                server.args,
+                ["-y", "context-mode@2.2.4", "server", "--agent", agent]
+            );
             assert_eq!(server.clients, [client]);
         }
+        let claude: serde_json::Value =
+            serde_json::from_str(&crate::config::claude_mcp_config(&starter.mcp_servers).unwrap())
+                .unwrap();
+        assert!(claude["mcpServers"]["plugin_context-mode_context-mode"].is_object());
         assert_eq!(starter.mcp_servers.len(), 5);
         assert_eq!(starter.setup.len(), 6);
         assert!(starter.setup.iter().any(|setup| {
