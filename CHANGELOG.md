@@ -7,7 +7,10 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-02
+
 ### Changed
+- Each native room may hold at most 32 unsent messages (queued, held, sending or uncertain) within the 200-message outbox. A send to a room at its limit fails with "room N already has 32 unsent messages; nothing was dropped"; other rooms keep receiving mail and nothing queued is evicted. Stale holds from earlier launches and finished messages do not count.
 - `crowded init` pins context-mode to `v2.2.4` with adapters for Claude, Codex and OpenCode, runs its MCP server pinned to the same version with `npx -y context-mode@2.2.4 server --agent <id>` for Claude and Codex under the names their hooks recognise (`context-mode` for Codex, `plugin_context-mode_context-mode` for Claude, so the `ctx_execute` security hook fires), and no longer declares `[[opencode_plugin]] package = "context-mode@2.2.4"`, which loaded the tools twice beside the linked plugin.
 
 ### Fixed

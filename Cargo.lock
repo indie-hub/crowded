@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "crowded"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "base64",
  "crossterm",
