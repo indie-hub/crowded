@@ -9315,6 +9315,137 @@ mod production_loop {
         (clipboard, terminal)
     }
 
+    fn pane_with_output(rows: u16, cols: u16) -> (Pane, mpsc::Sender<Vec<u8>>) {
+        let spec = room_spec("fixture", &[]);
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let writer = PaneWriter::spawn(pty.master.take_writer().unwrap());
+        let (output_tx, output_rx) = mpsc::channel();
+        let pane = Pane {
+            spec,
+            cwd: env::current_dir().unwrap(),
+            spawned_at: SystemTime::now(),
+            captured_session: session_state::fresh_capture_cell(),
+            environment: GuestEnvironment::new([]),
+            child: ChildGuard {
+                child: None,
+                #[cfg(windows)]
+                tree: None,
+            },
+            master: pty.master,
+            writer,
+            output_rx,
+            response_tail: Vec::new(),
+            parser: Parser::new(rows, cols, SCROLLBACK_LINES),
+            scroll_offset: 0,
+            headroom_active: false,
+            _opencode_config: None,
+            native: None,
+            codex_no_report_notice: false,
+            rollout_check_at: None,
+        };
+        (pane, output_tx)
+    }
+
+    enum OutputStep {
+        Event(Event),
+        Output(Vec<u8>),
+        Idle,
+    }
+
+    struct OutputEvents {
+        steps: VecDeque<OutputStep>,
+        sender: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl OutputEvents {
+        fn new(sender: mpsc::Sender<Vec<u8>>, steps: Vec<OutputStep>) -> Self {
+            Self {
+                steps: steps.into(),
+                sender,
+            }
+        }
+    }
+
+    impl EventSource for OutputEvents {
+        fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+            loop {
+                match self.steps.front() {
+                    Some(OutputStep::Output(bytes)) => {
+                        let bytes = bytes.clone();
+                        self.steps.pop_front();
+                        self.sender.send(bytes).unwrap();
+                    }
+                    Some(OutputStep::Idle) => {
+                        self.steps.pop_front();
+                        return Ok(false);
+                    }
+                    Some(OutputStep::Event(_)) => return Ok(true),
+                    None => return Ok(false),
+                }
+            }
+        }
+
+        fn read(&mut self) -> io::Result<Event> {
+            match self.steps.pop_front() {
+                Some(OutputStep::Event(event)) => Ok(event),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "no scripted event",
+                )),
+            }
+        }
+    }
+
+    fn run_selection_with_output(
+        seed: &[u8],
+        steps: Vec<OutputStep>,
+    ) -> (Vec<u8>, Terminal<TestBackend>) {
+        let root = tempfile::tempdir().unwrap();
+        let (mut pane, sender) = pane_with_output(21, 42);
+        pane.parser.process(seed);
+        let mut panes = vec![pane];
+        let mut router = None;
+        let mut codex = vec![None];
+        let environments = vec![GuestEnvironment::new([])];
+        let now = Instant::now();
+        let mut spawned_at = vec![now];
+        let mut last_output = vec![None];
+        let mut pane_sizes = vec![selection_size()];
+        let mut notice = Notices::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut events = OutputEvents::new(sender, steps);
+        let mut doorbell = SilentDoorbell::new(root.path().join("doorbell.sock"));
+        let mut clipboard = Vec::new();
+        crate::app::run_loop(
+            &mut terminal,
+            &mut events,
+            &mut doorbell,
+            &mut panes,
+            &mut router,
+            &mut codex,
+            &environments,
+            &mut spawned_at,
+            &mut last_output,
+            &mut pane_sizes,
+            &[],
+            100,
+            &mut notice,
+            &[true],
+            1,
+            &crate::config::LayoutConfig::default(),
+            &mut clipboard,
+        )
+        .unwrap();
+        (clipboard, terminal)
+    }
+
     #[test]
     fn synthetic_drag_selects_one_pane_and_writes_exact_osc52_bytes() {
         let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
@@ -9330,18 +9461,12 @@ mod production_loop {
         assert_eq!(clipboard, osc52("bcdefghij\nklmn"));
         let buffer = terminal.backend().buffer();
         assert!(
-            buffer
+            !buffer
                 .cell((2, 1))
                 .unwrap()
                 .modifier
-                .contains(Modifier::REVERSED)
-        );
-        assert!(
-            !buffer
-                .cell((1, 1))
-                .unwrap()
-                .modifier
-                .contains(Modifier::REVERSED)
+                .contains(Modifier::REVERSED),
+            "release returns the pane to the live screen"
         );
     }
 
@@ -9398,19 +9523,19 @@ mod production_loop {
     }
 
     #[test]
-    fn wheel_after_a_selection_clears_the_highlight() {
+    fn wheel_during_a_drag_cancels_without_copying() {
         let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
         let (clipboard, terminal) = run_selection(
             seed,
             vec![
                 mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
                 mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
-                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 mouse(1, 0, MouseEventKind::ScrollUp),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 key(KeyCode::Char('q'), KeyModifiers::CONTROL),
             ],
         );
-        assert_eq!(clipboard, osc52("bcd"));
+        assert!(clipboard.is_empty(), "wheel cancels the gesture");
         let buffer = terminal.backend().buffer();
         assert!(
             !buffer
@@ -9422,19 +9547,19 @@ mod production_loop {
     }
 
     #[test]
-    fn resize_after_a_selection_clears_the_highlight() {
+    fn resize_during_a_drag_cancels_without_copying() {
         let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
         let (clipboard, terminal) = run_selection(
             seed,
             vec![
                 mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
                 mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
-                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 Event::Resize(80, 24),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 key(KeyCode::Char('q'), KeyModifiers::CONTROL),
             ],
         );
-        assert_eq!(clipboard, osc52("bcd"));
+        assert!(clipboard.is_empty(), "resize cancels the gesture");
         let buffer = terminal.backend().buffer();
         assert!(
             !buffer
@@ -9446,19 +9571,19 @@ mod production_loop {
     }
 
     #[test]
-    fn escape_clears_the_selection_highlight() {
+    fn escape_during_a_drag_cancels_without_copying() {
         let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
         let (clipboard, terminal) = run_selection(
             seed,
             vec![
                 mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
                 mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
-                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 key(KeyCode::Esc, KeyModifiers::NONE),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
                 key(KeyCode::Char('q'), KeyModifiers::CONTROL),
             ],
         );
-        assert_eq!(clipboard, osc52("bcd"));
+        assert!(clipboard.is_empty(), "Esc cancels the gesture");
         let buffer = terminal.backend().buffer();
         assert!(
             !buffer
@@ -9467,6 +9592,106 @@ mod production_loop {
                 .modifier
                 .contains(Modifier::REVERSED)
         );
+    }
+
+    #[test]
+    fn page_down_during_a_drag_cancels_without_copying() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
+                key(KeyCode::PageDown, KeyModifiers::NONE),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert!(clipboard.is_empty(), "PageDown cancels the gesture");
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn output_during_a_drag_uses_the_snapshot_text() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection_with_output(
+            seed,
+            vec![
+                OutputStep::Event(mouse(1, 0, MouseEventKind::Down(MouseButton::Left))),
+                OutputStep::Output(b"\x1b[1;1HZZZZZZZZZZ".to_vec()),
+                OutputStep::Event(mouse(5, 0, MouseEventKind::Drag(MouseButton::Left))),
+                OutputStep::Event(mouse(5, 0, MouseEventKind::Up(MouseButton::Left))),
+                OutputStep::Event(key(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcdef"));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((2, 1)).unwrap().symbol(), "Z");
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED),
+            "release returns the pane to live output"
+        );
+    }
+
+    #[test]
+    fn frozen_pane_renders_the_snapshot_until_release() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection_with_output(
+            seed,
+            vec![
+                OutputStep::Event(mouse(1, 0, MouseEventKind::Down(MouseButton::Left))),
+                OutputStep::Output(b"\x1b[1;1HZZZZZZZZZZ".to_vec()),
+                OutputStep::Event(mouse(3, 0, MouseEventKind::Drag(MouseButton::Left))),
+                OutputStep::Idle,
+                OutputStep::Event(key(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            ],
+        );
+        assert!(clipboard.is_empty(), "no release means no copy");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            buffer.cell((2, 1)).unwrap().symbol(),
+            "b",
+            "the held pane still shows the press-time text"
+        );
+        assert!(
+            buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED),
+            "the held selection is highlighted on the snapshot"
+        );
+    }
+
+    #[test]
+    fn scrolling_output_during_a_drag_does_not_cancel() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let mut scrolling = Vec::new();
+        for index in 0..30 {
+            scrolling.extend_from_slice(format!("scroll {index}\r\n").as_bytes());
+        }
+        let (clipboard, _) = run_selection_with_output(
+            seed,
+            vec![
+                OutputStep::Event(mouse(1, 0, MouseEventKind::Down(MouseButton::Left))),
+                OutputStep::Output(scrolling),
+                OutputStep::Event(mouse(5, 0, MouseEventKind::Drag(MouseButton::Left))),
+                OutputStep::Event(mouse(5, 0, MouseEventKind::Up(MouseButton::Left))),
+                OutputStep::Event(key(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcdef"));
     }
 
     #[test]

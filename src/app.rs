@@ -27,7 +27,7 @@ use ratatui::{
     text::{Line, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
-use tui_term::widget::PseudoTerminal;
+use tui_term::{vt100::Screen, widget::PseudoTerminal};
 
 use crate::{
     config::{
@@ -42,7 +42,7 @@ use crate::{
     },
     mailroom::Mailroom,
     native_route::{self, NativeRouter, NoticeSeverity},
-    pane::{self, Pane, Selection, SelectionCell, selected_text},
+    pane::{self, Pane, Selection, SelectionCell, selected_text_from_screen},
     room_detail::{DetailEvent, RoomDetail, apply_detail_event, collect_detail},
 };
 
@@ -3936,6 +3936,7 @@ where
     let mut focused = 0;
     let mut input_mode = InputMode::Normal;
     let mut selection: Option<Selection> = None;
+    let mut frozen_screen: Option<Screen> = None;
     // How far the mailroom popup is scrolled. Reset whenever it opens; the
     // notice history itself is kept on open and cleared on dismiss, so the
     // failures the status row points at are still there to scroll to.
@@ -4004,7 +4005,6 @@ where
             break;
         }
         let now = Instant::now();
-        let previous_outputs = last_output.to_vec();
         let mut input_ready = vec![false; room_count];
         run_rooms_iteration(
             doorbell,
@@ -4033,15 +4033,6 @@ where
             layout,
             now,
         )?;
-
-        // New output in the selected pane changes the displayed viewport, so a
-        // highlight kept from before it would no longer describe the text.
-        let output_changed = selection
-            .as_ref()
-            .is_some_and(|current| previous_outputs[current.pane] != last_output[current.pane]);
-        if output_changed {
-            selection = None;
-        }
 
         // Drain any completed background results without blocking.
         while let Ok((index, (refreshed, cost))) = cost_rx.try_recv() {
@@ -4143,9 +4134,15 @@ where
                 };
                 let block = Block::bordered().title(title).border_style(border_style);
 
+                let frozen = selection
+                    .filter(|current| current.pane == index)
+                    .and_then(|_| frozen_screen.as_ref());
                 if pane_has_parser_viewport(*area) {
-                    // PseudoTerminal paints this pane's VT screen into its block.
-                    frame.render_widget(PseudoTerminal::new(pane.screen()).block(block), *area);
+                    // During a drag this pane renders from the snapshot taken
+                    // at press, so later guest output cannot move the text
+                    // under the pointer.
+                    let screen = frozen.unwrap_or_else(|| pane.screen());
+                    frame.render_widget(PseudoTerminal::new(screen).block(block), *area);
                 } else {
                     // At absurdly small sizes, draw only the safe outer border.
                     frame.render_widget(block, *area);
@@ -4153,7 +4150,7 @@ where
                 if let Some(current) = selection
                     && current.pane == index
                 {
-                    let screen = pane.screen().size();
+                    let screen = frozen.unwrap_or_else(|| pane.screen()).size();
                     highlight_selection(frame.buffer_mut(), *area, &current, screen);
                 }
             }
@@ -4624,6 +4621,7 @@ where
                                 && selection.is_some()
                             {
                                 selection = None;
+                                frozen_screen = None;
                             } else if key.code == KeyCode::Char('w')
                                 && key.modifiers == KeyModifiers::CONTROL
                                 && key.kind == KeyEventKind::Press
@@ -4649,8 +4647,9 @@ where
                                     let rows = panes[focused].visible_height();
                                     panes[focused].scroll_up(rows);
                                 }
-                                if selection.is_some_and(|s| s.pane == focused) {
+                                if selection.is_some() {
                                     selection = None;
+                                    frozen_screen = None;
                                 }
                             } else if key.code == KeyCode::PageDown
                                 && key.kind == KeyEventKind::Press
@@ -4661,8 +4660,9 @@ where
                                     let rows = panes[focused].visible_height();
                                     panes[focused].scroll_down(rows);
                                 }
-                                if selection.is_some_and(|s| s.pane == focused) {
+                                if selection.is_some() {
                                     selection = None;
+                                    frozen_screen = None;
                                 }
                             } else if panes[focused].is_online() {
                                 if let Some((message, severity)) =
@@ -4770,6 +4770,7 @@ where
                         pane.resize(*size)?;
                     }
                     selection = None;
+                    frozen_screen = None;
                 }
                 // Wheel routing depends on whether the focused pane is in
                 // alternate-screen mode: primary screen scrolls parent
@@ -4799,6 +4800,9 @@ where
                                     let screen = panes[index].screen().size();
                                     let cell =
                                         cell_in_pane(areas[index], mouse.column, mouse.row, screen);
+                                    panes[index].apply_scroll();
+                                    frozen_screen = Some(panes[index].screen().clone());
+                                    panes[index].restore_scroll();
                                     selection = Some(Selection {
                                         pane: index,
                                         anchor: cell,
@@ -4809,7 +4813,10 @@ where
                             MouseEventKind::Drag(MouseButton::Left) if selection.is_some() => {
                                 let mouse = drain_drag_burst(mouse, events, &mut stashed_events)?;
                                 if let Some(current) = selection.as_mut() {
-                                    let screen = panes[current.pane].screen().size();
+                                    let screen = frozen_screen
+                                        .as_ref()
+                                        .map(Screen::size)
+                                        .unwrap_or_else(|| panes[current.pane].screen().size());
                                     current.cursor = cell_in_pane(
                                         areas[current.pane],
                                         mouse.column,
@@ -4819,24 +4826,23 @@ where
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) if selection.is_some() => {
-                                if let Some(current) = selection {
-                                    let screen = panes[current.pane].screen().size();
+                                if let (Some(current), Some(frozen)) =
+                                    (selection, frozen_screen.as_ref())
+                                {
                                     let released = cell_in_pane(
                                         areas[current.pane],
                                         mouse.column,
                                         mouse.row,
-                                        screen,
+                                        frozen.size(),
                                     );
-                                    if released == current.anchor
-                                        && current.cursor == current.anchor
+                                    if released != current.anchor
+                                        || current.cursor != current.anchor
                                     {
-                                        selection = None;
-                                    } else {
                                         let ended = Selection {
                                             cursor: released,
                                             ..current
                                         };
-                                        let text = selected_text(&mut panes[ended.pane], &ended);
+                                        let text = selected_text_from_screen(frozen, &ended);
                                         if !text.is_empty() {
                                             match copy_to_clipboard(&text, clipboard) {
                                                 Ok(truncated) => {
@@ -4859,9 +4865,10 @@ where
                                                 ),
                                             }
                                         }
-                                        selection = Some(ended);
                                     }
                                 }
+                                selection = None;
+                                frozen_screen = None;
                             }
                             MouseEventKind::ScrollUp => {
                                 if panes[focused].is_alternate_screen() {
@@ -4881,8 +4888,9 @@ where
                             }
                             _ => {}
                         }
-                        if wheel_changed_view && selection.is_some_and(|s| s.pane == focused) {
+                        if wheel_changed_view && selection.is_some() {
                             selection = None;
+                            frozen_screen = None;
                         }
                     }
                 }

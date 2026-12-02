@@ -2347,23 +2347,22 @@ impl Selection {
     }
 }
 
+#[cfg(test)]
 struct ScrollRestore<'a>(&'a mut Pane);
 
+#[cfg(test)]
 impl Drop for ScrollRestore<'_> {
     fn drop(&mut self) {
         self.0.restore_scroll();
     }
 }
 
-/// Reads the selected cells from the displayed viewport and restores the
-/// parser to the live bottom even if the read unwinds.
-pub(crate) fn selected_text(pane: &mut Pane, selection: &Selection) -> String {
-    pane.apply_scroll();
-    let guard = ScrollRestore(pane);
+/// Reads the selected cells from a screen already showing the intended view.
+pub(crate) fn selected_text_from_screen(screen: &Screen, selection: &Selection) -> String {
     let (start, end) = selection.ordered();
-    let (_, cols) = guard.0.screen().size();
+    let (_, cols) = screen.size();
     let end_col = end.col.saturating_add(1).min(cols);
-    let raw = guard.0.screen().contents_between(
+    let raw = screen.contents_between(
         start.row,
         start.col.min(cols.saturating_sub(1)),
         end.row,
@@ -2373,6 +2372,15 @@ pub(crate) fn selected_text(pane: &mut Pane, selection: &Selection) -> String {
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Reads the selected cells from the displayed viewport and restores the
+/// parser to the live bottom even if the read unwinds.
+#[cfg(test)]
+pub(crate) fn selected_text(pane: &mut Pane, selection: &Selection) -> String {
+    pane.apply_scroll();
+    let guard = ScrollRestore(pane);
+    selected_text_from_screen(guard.0.screen(), selection)
 }
 
 impl Pane {
