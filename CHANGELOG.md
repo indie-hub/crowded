@@ -7,6 +7,11 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.55.1] - 2026-12-02
+
+### Fixed
+- Installing ponytail no longer fails with "ponytail needs a local source path". Its Codex marketplace points back at its own repository by URL; Crowded now uses the plugin's root hooks when that URL matches the installed source (ignoring a trailing `/` or `.git`) and the root manifest declares hooks. A URL naming a different repository, or any other non-local source, is still refused.
+
 ## [0.55.0] - 2026-12-02
 
 ### Added
