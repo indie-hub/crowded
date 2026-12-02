@@ -1201,6 +1201,10 @@ mod tests {
             );
         }
 
+        // The refusal must not touch what is already saved, so compare the
+        // whole file immediately around it, then parse it for the fields the
+        // bound depends on.
+        let before = fs::read(&path).unwrap();
         let error = outbox
             .enqueue("s".into(), a.clone(), "one too many".into())
             .unwrap_err();
@@ -1210,17 +1214,32 @@ mod tests {
                 .contains("room a already has 32 unsent messages"),
             "{error}"
         );
+        let after = fs::read(&path).unwrap();
+        assert_eq!(after, before, "a refusal rewrote the outbox");
+
+        let saved: State = serde_json::from_slice(&after).unwrap();
+        assert_eq!(saved.messages.len(), PER_ROOM_LIVE_LIMIT);
+        assert_eq!(
+            saved.sequences.get("a"),
+            Some(&(PER_ROOM_LIVE_LIMIT as u64)),
+            "a refusal took a sequence number"
+        );
+        for id in &ids {
+            assert!(
+                saved.messages.iter().any(|m| m.id == *id),
+                "{id} was dropped"
+            );
+        }
+        assert!(
+            saved
+                .messages
+                .iter()
+                .all(|m| matches!(m.status, Status::Queued { hold: None }))
+        );
 
         outbox
             .enqueue("s".into(), b.clone(), "still welcome".into())
             .unwrap();
-
-        // The refusal left every saved row and the disk alone.
-        let saved = Outbox::startup_messages(&path);
-        assert_eq!(saved.len(), PER_ROOM_LIVE_LIMIT + 1);
-        for id in ids {
-            assert!(saved.iter().any(|m| m.id == id), "{id} was dropped");
-        }
     }
 
     /// Resolving one row frees the room's slot: the bound counts live rows on
@@ -1259,6 +1278,64 @@ mod tests {
             Status::Failed {
                 reason: DISCARDED.to_owned()
             }
+        );
+    }
+
+    /// An acknowledged row is history and frees the room's slot through the
+    /// receipt path the router uses; every id it held is still there.
+    #[test]
+    fn a_room_regains_its_bound_when_one_row_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let a = binding("a", 1);
+        let bindings = HashMap::from([(a.room.clone(), a.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, PER_ROOM_LIVE_LIMIT * 2, 100, 1).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..PER_ROOM_LIVE_LIMIT {
+            ids.push(
+                outbox
+                    .enqueue("s".into(), a.clone(), format!("m{n}"))
+                    .unwrap()
+                    .id,
+            );
+        }
+        assert!(
+            outbox
+                .enqueue("s".into(), a.clone(), "blocked".into())
+                .is_err()
+        );
+
+        // One row goes out and its receipt arrives.
+        outbox
+            .schedule(&bindings, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        wait(&mut outbox, &bindings);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let accepted = ids
+            .iter()
+            .find(|id| status_of(&outbox, id) == Status::Accepted)
+            .expect("one row was accepted")
+            .clone();
+        outbox
+            .acknowledge(&accepted, &a, &row_hash(&outbox, &accepted))
+            .unwrap();
+        assert_eq!(status_of(&outbox, &accepted), Status::Acknowledged);
+
+        outbox
+            .enqueue("s".into(), a.clone(), "later".into())
+            .unwrap();
+        for id in &ids {
+            assert!(
+                outbox.state.messages.iter().any(|m| &m.id == id),
+                "{id} was dropped"
+            );
+        }
+        // The room is full again with the replacement row.
+        assert!(
+            outbox
+                .enqueue("s".into(), a.clone(), "again".into())
+                .is_err()
         );
     }
 
