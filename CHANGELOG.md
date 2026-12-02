@@ -7,6 +7,15 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-02
+
+### Added
+- Room layout presets. An optional `[layout]` table in `crowded.toml` picks `preset = "grid"` (the default, today's layout), `"main-left"`, `"main-top"`, `"columns"` or `"rows"`, with `main_size` (percent, 1-99) and `main` (the main room's number). An invalid layout is rejected at startup with the field named.
+- Mouse selection inside a room. Drag inside a pane to highlight text in that room only; releasing the button copies it to the clipboard through OSC 52. The pane holds still while the button is down, so a room that keeps printing copies exactly what was shown. Soft-wrapped lines are joined. Esc, the wheel, resizing and Page Up/Down cancel a selection.
+
+### Fixed
+- Pasting from the outer terminal now reaches the focused room as one bracketed paste. Before, each newline arrived as Enter and submitted the room's prompt line by line.
+
 ## [0.54.1] - 2026-12-02
 
 ### Fixed
