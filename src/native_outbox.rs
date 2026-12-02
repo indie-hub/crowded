@@ -1182,6 +1182,140 @@ mod tests {
         assert!(outbox.state.messages.iter().any(|m| m.text == "live two"));
     }
 
+    /// A room that stops receiving can reach its own bound while other rooms
+    /// keep sending; refusing changes nothing already saved.
+    #[test]
+    fn one_rooms_live_backlog_is_refused_without_touching_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let a = binding("a", 1);
+        let b = binding("b", 1);
+        let mut outbox = Outbox::open(&path, PER_ROOM_LIVE_LIMIT * 2, 100, 1).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..PER_ROOM_LIVE_LIMIT {
+            ids.push(
+                outbox
+                    .enqueue("s".into(), a.clone(), format!("m{n}"))
+                    .unwrap()
+                    .id,
+            );
+        }
+
+        let error = outbox
+            .enqueue("s".into(), a.clone(), "one too many".into())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("room a already has 32 unsent messages"),
+            "{error}"
+        );
+
+        outbox
+            .enqueue("s".into(), b.clone(), "still welcome".into())
+            .unwrap();
+
+        // The refusal left every saved row and the disk alone.
+        let saved = Outbox::startup_messages(&path);
+        assert_eq!(saved.len(), PER_ROOM_LIVE_LIMIT + 1);
+        for id in ids {
+            assert!(saved.iter().any(|m| m.id == id), "{id} was dropped");
+        }
+    }
+
+    /// Resolving one row frees the room's slot: the bound counts live rows on
+    /// disk, not a tally remembered in memory.
+    #[test]
+    fn a_room_regains_its_bound_when_one_row_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let a = binding("a", 1);
+        let mut outbox = Outbox::open(&path, PER_ROOM_LIVE_LIMIT + 1, 100, 1).unwrap();
+        outbox.set_pending(&["a".to_owned()]).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..PER_ROOM_LIVE_LIMIT {
+            ids.push(
+                outbox
+                    .enqueue("s".into(), a.clone(), format!("m{n}"))
+                    .unwrap()
+                    .id,
+            );
+        }
+        assert!(
+            outbox
+                .enqueue("s".into(), a.clone(), "blocked".into())
+                .is_err()
+        );
+
+        let first = ids[0].clone();
+        let (hash, hold) = held_row(&outbox, &first);
+        outbox.discard("a", &first, &hash, &hold).unwrap();
+        outbox
+            .enqueue("s".into(), a.clone(), "later".into())
+            .unwrap();
+        assert_eq!(outbox.state.messages.len(), PER_ROOM_LIVE_LIMIT + 1);
+        assert_eq!(
+            status_of(&outbox, &first),
+            Status::Failed {
+                reason: DISCARDED.to_owned()
+            }
+        );
+    }
+
+    /// The bound is derived from saved rows, so a reopen cannot forget that a
+    /// room is full.
+    #[test]
+    fn a_full_room_is_still_full_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let a = binding("a", 1);
+        let b = binding("b", 1);
+        {
+            let mut outbox = Outbox::open(&path, PER_ROOM_LIVE_LIMIT * 2, 100, 1).unwrap();
+            for n in 0..PER_ROOM_LIVE_LIMIT {
+                outbox
+                    .enqueue("s".into(), a.clone(), format!("m{n}"))
+                    .unwrap();
+            }
+        }
+
+        let mut reopened = Outbox::open(&path, PER_ROOM_LIVE_LIMIT * 2, 100, 1).unwrap();
+        let error = reopened
+            .enqueue("s".into(), a.clone(), "one too many".into())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("already has 32 unsent messages"),
+            "{error}"
+        );
+        reopened
+            .enqueue("s".into(), b.clone(), "still welcome".into())
+            .unwrap();
+    }
+
+    /// Mail from an earlier launch never holds its room: it is not live work.
+    #[test]
+    fn stale_mail_for_a_room_does_not_count_toward_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.json");
+        let old = binding("a", 1);
+        let new = binding("a", 2);
+        let current = HashMap::from([(new.room.clone(), new.clone())]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut outbox = Outbox::open(&path, PER_ROOM_LIVE_LIMIT * 2, 100, 1).unwrap();
+        for n in 0..PER_ROOM_LIVE_LIMIT {
+            outbox
+                .enqueue("s".into(), old.clone(), format!("m{n}"))
+                .unwrap();
+        }
+        outbox
+            .schedule(&current, false, false, &[], fake(&calls, accepted))
+            .unwrap();
+        assert!(outbox.state.messages.iter().all(is_stale_hold));
+
+        outbox.enqueue("s".into(), new, "fresh".into()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn accepted_history_is_trimmed_when_a_reopened_outbox_takes_new_mail() {
         let dir = tempfile::tempdir().unwrap();
@@ -3758,6 +3892,12 @@ mod tests {
 /// reaching it refuses new mail with a clear error.
 const STALE_HELD_LIMIT: usize = 1000;
 
+/// One room may take at most this share of the global capacity, so a room that
+/// stops receiving cannot starve the others. Provisional: no backlog has been
+/// observed here, so the value is sized for a healthy room rather than a
+/// measured peak. Nothing is evicted; reaching it refuses that room's mail.
+const PER_ROOM_LIVE_LIMIT: usize = 32;
+
 /// Whether a held row proves its message was never sent, so loading it may
 /// make it terminal. H1's legacy reasons are exact history; TOO_LARGE and an
 /// unconfirmed save are exact current reasons; a mod-prefixed reason is a
@@ -3789,6 +3929,14 @@ fn is_history(status: &Status) -> bool {
         status,
         Status::Accepted | Status::Acknowledged | Status::Failed { .. }
     )
+}
+
+/// Whether a row occupies live capacity. History is bounded on its own and
+/// mail held for an earlier launch is not work this launch can do, so neither
+/// takes a slot. Both capacity checks share this predicate so they cannot
+/// disagree about what counts.
+fn is_live(message: &Message) -> bool {
+    !is_history(&message.status) && !is_stale_hold(message)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -4751,13 +4899,20 @@ impl Outbox {
         // History is bounded on its own, so it can never fill the outbox.
         self.trim_history(&mut next);
         // Mail held for an earlier launch is kept but is not live work.
-        let pending = next
-            .messages
-            .iter()
-            .filter(|m| !is_history(&m.status) && !is_stale_hold(m))
-            .count();
+        let pending = next.messages.iter().filter(|m| is_live(m)).count();
         if pending >= self.capacity {
             return Err(io::Error::other("outbox full"));
+        }
+        let room_pending = next
+            .messages
+            .iter()
+            .filter(|m| is_live(m) && m.destination == binding.room)
+            .count();
+        if room_pending >= PER_ROOM_LIVE_LIMIT {
+            return Err(io::Error::other(format!(
+                "room {room} already has {room_pending} unsent messages; nothing was dropped",
+                room = binding.room
+            )));
         }
         if next.messages.iter().filter(|m| is_stale_hold(m)).count() >= self.stale_held_limit {
             return Err(io::Error::other(
