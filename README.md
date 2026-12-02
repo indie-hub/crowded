@@ -108,6 +108,26 @@ Optional room fields include `args`, `cwd`, `model_tier` (`fast`, `balanced`,
 or `deep`), `cost_tier` (`low`, `medium`, or `high`), and `use_headroom = true`
 when the `headroom` executable is on `PATH`.
 
+### Room layout
+
+Room panes default to a roughly square grid. An optional `[layout]` table picks
+a named shape instead:
+
+```toml
+[layout]
+preset = "main-left"
+main_size = 60
+main = 1
+```
+
+`preset` is `grid` (the default), `main-left`, `main-top`, `columns`, or `rows`.
+`main-left` gives room `main` the left `main_size` percent and lays the other
+rooms out as the usual grid in the remainder; `main-top` does the same with the
+top. `columns` puts every room in one row and `rows` in one column. `main_size`
+must be between 1 and 99 and `main` must name an existing room. When a terminal
+is too small for the chosen shape, that frame falls back to the grid; the
+configuration is unchanged.
+
 ### Native OpenCode rooms (opt-in)
 
 An OpenCode room with `native_delivery = true` runs its own Crowded-owned

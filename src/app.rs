@@ -30,10 +30,10 @@ use tui_term::widget::PseudoTerminal;
 
 use crate::{
     config::{
-        RoomFieldUpdate, RoomScheduling, RoomSpec, TokenPricing, crowded_toml_path,
-        parse_allow_control_input, parse_capabilities_input, parse_cost_tier_input,
-        parse_fuse_size_input, parse_model_tier_input, persist_fuse_size, persist_room_fields,
-        room_specs, room_specs_resumed,
+        LayoutConfig, LayoutPreset, RoomFieldUpdate, RoomScheduling, RoomSpec, TokenPricing,
+        crowded_toml_path, parse_allow_control_input, parse_capabilities_input,
+        parse_cost_tier_input, parse_fuse_size_input, parse_model_tier_input, persist_fuse_size,
+        persist_room_fields, room_specs, room_specs_resumed,
     },
     doorbell::{
         ControlAction, Doorbell, DoorbellEvent, PulseSource, PulseState, RosterRoom,
@@ -1291,6 +1291,60 @@ fn pane_areas(area: Rect, room_count: usize) -> Vec<Rect> {
     areas
 }
 
+/// Pane rectangles for the configured preset, in room order.
+///
+/// A preset that cannot give every pane a parser viewport falls back to the
+/// grid for that frame, so shrinking the terminal never leaves an unrenderable
+/// pane. The configured layout is unchanged; the fallback is per frame.
+fn layout_areas(area: Rect, room_count: usize, layout: &LayoutConfig) -> Vec<Rect> {
+    if room_count == 0 {
+        return Vec::new();
+    }
+    let areas = match layout.preset {
+        LayoutPreset::Grid => pane_areas(area, room_count),
+        LayoutPreset::Columns => Layout::horizontal(vec![Constraint::Fill(1); room_count])
+            .split(area)
+            .to_vec(),
+        LayoutPreset::Rows => Layout::vertical(vec![Constraint::Fill(1); room_count])
+            .split(area)
+            .to_vec(),
+        LayoutPreset::MainLeft => main_with_grid(area, room_count, layout, false),
+        LayoutPreset::MainTop => main_with_grid(area, room_count, layout, true),
+    };
+    if layout.preset == LayoutPreset::Grid
+        || areas.iter().all(|area| pane_has_parser_viewport(*area))
+    {
+        return areas;
+    }
+    pane_areas(area, room_count)
+}
+
+/// The main room takes `main_size` percent along one axis; every other room
+/// keeps the grid inside the remainder, in room order.
+fn main_with_grid(
+    area: Rect,
+    room_count: usize,
+    layout: &LayoutConfig,
+    vertical: bool,
+) -> Vec<Rect> {
+    if room_count <= 1 {
+        return vec![area];
+    }
+    let constraints = [
+        Constraint::Percentage(layout.main_size),
+        Constraint::Percentage(100_u16.saturating_sub(layout.main_size)),
+    ];
+    let [main_area, rest_area] = if vertical {
+        Layout::vertical(constraints).areas(area)
+    } else {
+        Layout::horizontal(constraints).areas(area)
+    };
+    let mut areas = pane_areas(rest_area, room_count - 1);
+    let main_index = layout.main.saturating_sub(1).min(room_count - 1);
+    areas.insert(main_index, main_area);
+    areas
+}
+
 fn content_areas(area: Rect) -> (Rect, Rect, Rect) {
     let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let [rooms, pulse] =
@@ -1535,6 +1589,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         resolved.fuse_size,
         resolved.token_pricing,
         None,
+        resolved.layout,
     )
 }
 
@@ -1556,6 +1611,7 @@ pub(crate) fn resume_with(
         usize,
         Vec<TokenPricing>,
         Option<String>,
+        LayoutConfig,
     ) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resumed = pane::resume_supported_specs(&mut resolved.specs);
@@ -1567,6 +1623,7 @@ pub(crate) fn resume_with(
         resolved.fuse_size,
         resolved.token_pricing,
         notice,
+        resolved.layout,
     )
 }
 
@@ -3024,6 +3081,7 @@ fn run_with(
     fuse_size: usize,
     token_pricing: Vec<TokenPricing>,
     startup_notice: Option<String>,
+    layout: LayoutConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // A hang-up or a kill from outside ends the loop below like Ctrl+Q does.
     crate::shutdown::install();
@@ -3034,6 +3092,7 @@ fn run_with(
         fuse_size,
         token_pricing,
         startup_notice,
+        layout,
     );
     crate::native_launch::wait_for_reaps();
     result
@@ -3304,6 +3363,7 @@ pub(crate) fn run_rooms_iteration<D, B>(
     costs: &[Option<(Instant, String)>],
     fuse_size: usize,
     room_count: usize,
+    layout: &LayoutConfig,
     now: Instant,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -3561,7 +3621,7 @@ where
                         Some(term) => {
                             term.autoresize()?;
                             let (rooms, _, _) = content_areas(term.size()?.into());
-                            pane_size(pane_areas(rooms, room_count)[control.to])
+                            pane_size(layout_areas(rooms, room_count, layout)[control.to])
                         }
                         None => pane_sizes[control.to],
                     };
@@ -3758,6 +3818,7 @@ pub(crate) fn run_loop<B, E, D>(
     mut notice: &mut Notices,
     resumed: &[bool],
     room_count: usize,
+    layout: &LayoutConfig,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     B: Backend,
@@ -3864,6 +3925,7 @@ where
             &pulse_costs,
             fuse_size,
             room_count,
+            layout,
             now,
         )?;
 
@@ -3951,7 +4013,7 @@ where
         }
         terminal.draw(|frame| {
             let (rooms, pulse, status) = content_areas(frame.area());
-            let areas = pane_areas(rooms, room_count);
+            let areas = layout_areas(rooms, room_count, layout);
             for (index, (pane, area)) in panes.iter().zip(areas.iter()).enumerate() {
                 let border_style = if !pane.is_online() {
                     Style::default().fg(Color::Red)
@@ -4329,7 +4391,7 @@ where
                                         .map_err(|error| io::Error::other(error.to_string()))?
                                         .into(),
                                 );
-                                Ok(pane_size(pane_areas(rooms, room_count)[index]))
+                                Ok(pane_size(layout_areas(rooms, room_count, layout)[index]))
                             },
                             &mut panes,
                             router.as_mut(),
@@ -4571,7 +4633,7 @@ where
                             .map_err(|error| io::Error::other(error.to_string()))?
                             .into(),
                     );
-                    let areas = pane_areas(rooms, room_count);
+                    let areas = layout_areas(rooms, room_count, layout);
                     *pane_sizes = areas.iter().map(|area| pane_size(*area)).collect();
                     for (pane, size) in panes.iter_mut().zip(pane_sizes.iter()) {
                         pane.resize(*size)?;
@@ -4638,6 +4700,7 @@ fn run_rooms(
     fuse_size: usize,
     token_pricing: Vec<TokenPricing>,
     startup_notice: Option<String>,
+    layout: LayoutConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let room_count = specs.len();
     debug_assert_eq!(resumed.len(), room_count);
@@ -4707,7 +4770,7 @@ fn run_rooms(
     let mut router: Option<NativeRouter> = router;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (rooms, _, _) = content_areas(terminal.size()?.into());
-    let areas = pane_areas(rooms, room_count);
+    let areas = layout_areas(rooms, room_count, &layout);
     let mut last_output = vec![None::<Instant>; room_count];
     let mut pane_sizes: Vec<_> = areas.iter().map(|area| pane_size(*area)).collect();
     let mut notice = Notices::default();
@@ -4753,6 +4816,7 @@ fn run_rooms(
         &mut notice,
         &resumed,
         room_count,
+        &layout,
     )
 }
 

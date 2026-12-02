@@ -893,11 +893,12 @@ fn resume_runs_native_rooms_fresh_and_hands_the_notice_to_the_run() {
         specs: vec![native, room_spec("claude", &[])],
         fuse_size: 7,
         token_pricing: Vec::new(),
+        layout: crate::config::LayoutConfig::default(),
     };
     let mut seen = None;
     crate::app::resume_with(
         resolved,
-        |specs, resumed, resume, fuse, _pricing, notice| {
+        |specs, resumed, resume, fuse, _pricing, notice, _layout| {
             seen = Some((specs, resumed, resume, fuse, notice));
             Ok(())
         },
@@ -923,9 +924,10 @@ fn resume_runs_native_rooms_fresh_and_hands_the_notice_to_the_run() {
         specs: vec![room_spec("claude", &[])],
         fuse_size: 7,
         token_pricing: Vec::new(),
+        layout: crate::config::LayoutConfig::default(),
     };
     let mut plain_notice = Some("unset".to_owned());
-    crate::app::resume_with(plain, |_, _, _, _, _, notice| {
+    crate::app::resume_with(plain, |_, _, _, _, _, notice, _| {
         plain_notice = notice;
         Ok(())
     })
@@ -2449,6 +2451,7 @@ impl IterationHarness {
             &[],
             100,
             1,
+            &crate::config::LayoutConfig::default(),
             now,
         )
         .unwrap();
@@ -8761,6 +8764,7 @@ mod production_loop {
             &mut notice,
             &[false, false],
             2,
+            &crate::config::LayoutConfig::default(),
         )
         .unwrap();
 
@@ -8814,6 +8818,7 @@ mod production_loop {
             &mut notice,
             &[false, false],
             2,
+            &crate::config::LayoutConfig::default(),
         )
         .unwrap();
 
@@ -8921,6 +8926,7 @@ mod production_loop {
             &mut notice,
             &[true, true],
             2,
+            &crate::config::LayoutConfig::default(),
         )
         .unwrap();
 
@@ -9087,6 +9093,7 @@ mod production_loop {
             &mut notice,
             &[true, true],
             2,
+            &crate::config::LayoutConfig::default(),
         )
         .unwrap();
 
@@ -9216,6 +9223,7 @@ mod production_loop {
             &mut notice,
             &[true, true, true],
             3,
+            &crate::config::LayoutConfig::default(),
         )
         .unwrap();
 

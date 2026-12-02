@@ -2219,6 +2219,7 @@ impl ReportDispatch {
             costs,
             100,
             rooms,
+            &crate::config::LayoutConfig::default(),
             now,
         )
         .unwrap();
@@ -4145,6 +4146,215 @@ fn headroom_startup_lane_serializes_only_windows_headroom_spawns() {
 }
 
 #[test]
+fn every_preset_is_exact_at_a_fixed_six_room_size() {
+    let area = Rect::new(0, 0, 120, 40);
+    let cases = [
+        (
+            LayoutPreset::Grid,
+            [
+                Rect::new(0, 0, 40, 20),
+                Rect::new(40, 0, 40, 20),
+                Rect::new(80, 0, 40, 20),
+                Rect::new(0, 20, 40, 20),
+                Rect::new(40, 20, 40, 20),
+                Rect::new(80, 20, 40, 20),
+            ],
+        ),
+        (
+            LayoutPreset::MainLeft,
+            [
+                Rect::new(0, 0, 72, 40),
+                Rect::new(72, 0, 16, 20),
+                Rect::new(88, 0, 16, 20),
+                Rect::new(104, 0, 16, 20),
+                Rect::new(72, 20, 24, 20),
+                Rect::new(96, 20, 24, 20),
+            ],
+        ),
+        (
+            LayoutPreset::MainTop,
+            [
+                Rect::new(0, 0, 120, 24),
+                Rect::new(0, 24, 40, 8),
+                Rect::new(40, 24, 40, 8),
+                Rect::new(80, 24, 40, 8),
+                Rect::new(0, 32, 60, 8),
+                Rect::new(60, 32, 60, 8),
+            ],
+        ),
+        (
+            LayoutPreset::Columns,
+            [
+                Rect::new(0, 0, 20, 40),
+                Rect::new(20, 0, 20, 40),
+                Rect::new(40, 0, 20, 40),
+                Rect::new(60, 0, 20, 40),
+                Rect::new(80, 0, 20, 40),
+                Rect::new(100, 0, 20, 40),
+            ],
+        ),
+        (
+            LayoutPreset::Rows,
+            [
+                Rect::new(0, 0, 120, 7),
+                Rect::new(0, 7, 120, 6),
+                Rect::new(0, 13, 120, 7),
+                Rect::new(0, 20, 120, 7),
+                Rect::new(0, 27, 120, 6),
+                Rect::new(0, 33, 120, 7),
+            ],
+        ),
+    ];
+    for (preset, expected) in cases {
+        let layout = LayoutConfig {
+            preset,
+            main_size: 60,
+            main: 1,
+        };
+        assert_eq!(
+            layout_areas(area, 6, &layout),
+            expected,
+            "preset {preset:?}"
+        );
+    }
+}
+
+#[test]
+fn grid_preset_is_todays_grid() {
+    let layout = LayoutConfig::default();
+    assert_eq!(layout.preset, LayoutPreset::Grid);
+    for size in [(120, 40), (84, 39)] {
+        for room_count in 1..=6 {
+            let area = Rect::new(0, 0, size.0, size.1);
+            assert_eq!(
+                layout_areas(area, room_count, &layout),
+                pane_areas(area, room_count),
+                "{room_count} rooms at {size:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn main_left_places_room_one_beside_the_grid() {
+    let layout = LayoutConfig {
+        preset: LayoutPreset::MainLeft,
+        main_size: 60,
+        main: 1,
+    };
+    let areas = layout_areas(Rect::new(0, 0, 100, 40), 6, &layout);
+    assert_eq!(
+        areas,
+        [
+            Rect::new(0, 0, 60, 40),
+            Rect::new(60, 0, 13, 20),
+            Rect::new(73, 0, 14, 20),
+            Rect::new(87, 0, 13, 20),
+            Rect::new(60, 20, 20, 20),
+            Rect::new(80, 20, 20, 20),
+        ]
+    );
+}
+
+#[test]
+fn main_top_puts_room_one_above_the_grid() {
+    let layout = LayoutConfig {
+        preset: LayoutPreset::MainTop,
+        main_size: 60,
+        main: 1,
+    };
+    let areas = layout_areas(Rect::new(0, 0, 100, 40), 6, &layout);
+    assert_eq!(
+        areas,
+        [
+            Rect::new(0, 0, 100, 24),
+            Rect::new(0, 24, 33, 8),
+            Rect::new(33, 24, 34, 8),
+            Rect::new(67, 24, 33, 8),
+            Rect::new(0, 32, 50, 8),
+            Rect::new(50, 32, 50, 8),
+        ]
+    );
+}
+
+#[test]
+fn main_room_index_keeps_the_other_rooms_in_order() {
+    let layout = LayoutConfig {
+        preset: LayoutPreset::MainLeft,
+        main_size: 60,
+        main: 3,
+    };
+    let areas = layout_areas(Rect::new(0, 0, 120, 40), 6, &layout);
+    assert_eq!(
+        areas,
+        [
+            Rect::new(72, 0, 16, 20),
+            Rect::new(88, 0, 16, 20),
+            Rect::new(0, 0, 72, 40),
+            Rect::new(104, 0, 16, 20),
+            Rect::new(72, 20, 24, 20),
+            Rect::new(96, 20, 24, 20),
+        ]
+    );
+}
+
+#[test]
+fn columns_and_rows_split_evenly_in_room_order() {
+    let columns = LayoutConfig {
+        preset: LayoutPreset::Columns,
+        main_size: 60,
+        main: 1,
+    };
+    let areas = layout_areas(Rect::new(0, 0, 120, 41), 6, &columns);
+    let expected: Vec<Rect> = (0..6)
+        .map(|column| Rect::new(column * 20, 0, 20, 41))
+        .collect();
+    assert_eq!(areas, expected);
+
+    let rows = LayoutConfig {
+        preset: LayoutPreset::Rows,
+        main_size: 60,
+        main: 1,
+    };
+    let areas = layout_areas(Rect::new(0, 0, 120, 41), 6, &rows);
+    assert_eq!(
+        areas,
+        [
+            Rect::new(0, 0, 120, 7),
+            Rect::new(0, 7, 120, 7),
+            Rect::new(0, 14, 120, 7),
+            Rect::new(0, 21, 120, 6),
+            Rect::new(0, 27, 120, 7),
+            Rect::new(0, 34, 120, 7),
+        ]
+    );
+}
+
+#[test]
+fn a_preset_that_cannot_fit_every_pane_falls_back_to_grid() {
+    let area = Rect::new(0, 0, 20, 12);
+    let layout = LayoutConfig {
+        preset: LayoutPreset::MainLeft,
+        main_size: 90,
+        main: 1,
+    };
+    // A 2-column remainder cannot hold a parser viewport, so the frame uses
+    // the grid while the configured layout stays untouched.
+    assert_eq!(
+        layout_areas(area, 6, &layout),
+        pane_areas(area, 6),
+        "the too-narrow remainder must fall back to the grid"
+    );
+    let unchanged = LayoutConfig {
+        preset: LayoutPreset::MainLeft,
+        main_size: 90,
+        main: 1,
+    };
+    assert_eq!(layout, unchanged);
+    assert_eq!(layout_areas(Rect::default(), 0, &layout), Vec::new());
+}
+
+#[test]
 fn pane_areas_tile_any_number_of_rooms() {
     let areas = pane_areas(Rect::new(0, 0, 120, 40), 3);
     assert_eq!(
@@ -5079,6 +5289,7 @@ mod loop_behaviour {
             &mut notice,
             &[false],
             1,
+            &LayoutConfig::default(),
         )
         .unwrap();
 

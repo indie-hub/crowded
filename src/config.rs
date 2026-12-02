@@ -29,6 +29,54 @@ pub(crate) const DEFAULT_FUSE_LIMIT: usize = 20;
 const TOKEN_PRICING_FILE: &str = "token_pricing.toml";
 pub(crate) const CROWDED_TOML: &str = "crowded.toml";
 
+/// Named pane-layout presets selectable in the optional `[layout]` table.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum LayoutPreset {
+    /// Today's roughly-square grid.
+    #[default]
+    Grid,
+    /// One room beside the others, which keep the grid.
+    MainLeft,
+    /// One room above the others, which keep the grid.
+    MainTop,
+    /// Every room in one horizontal row.
+    Columns,
+    /// Every room in one vertical stack.
+    Rows,
+}
+
+const fn default_main_size() -> u16 {
+    60
+}
+
+const fn default_main() -> usize {
+    1
+}
+
+/// Optional `[layout]` table. `main_size` and `main` only affect `main-*`
+/// presets; [validate_layout] still checks them so a dormant typo cannot hide.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LayoutConfig {
+    #[serde(default)]
+    pub(crate) preset: LayoutPreset,
+    #[serde(default = "default_main_size")]
+    pub(crate) main_size: u16,
+    #[serde(default = "default_main")]
+    pub(crate) main: usize,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            preset: LayoutPreset::default(),
+            main_size: default_main_size(),
+            main: default_main(),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RoomFile {
@@ -45,6 +93,8 @@ pub(crate) struct RoomFile {
     /// Omitting the field defaults to [`DEFAULT_FUSE_LIMIT`].
     #[serde(default)]
     pub(crate) fuse_size: Option<usize>,
+    #[serde(default)]
+    pub(crate) layout: LayoutConfig,
 }
 
 /// Config values resolved from `RoomFile` for use at runtime.
@@ -52,6 +102,7 @@ pub(crate) struct ResolvedConfig {
     pub(crate) specs: Vec<RoomSpec>,
     pub(crate) fuse_size: usize,
     pub(crate) token_pricing: Vec<TokenPricing>,
+    pub(crate) layout: LayoutConfig,
 }
 
 #[derive(Clone, Deserialize)]
@@ -497,6 +548,28 @@ fn add_shared_toolbox(
     Ok(())
 }
 
+fn validate_layout(layout: &LayoutConfig, room_count: usize) -> io::Result<()> {
+    if !(1..=99).contains(&layout.main_size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "layout.main_size must be between 1 and 99, got {}",
+                layout.main_size
+            ),
+        ));
+    }
+    if layout.main < 1 || layout.main > room_count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "layout.main must name a room between 1 and {room_count}, got {}",
+                layout.main
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn room_specs_from_file(
     file: RoomFile,
     inject_shared_mcps: bool,
@@ -508,6 +581,7 @@ fn room_specs_from_file(
             "crowded.toml needs at least two rooms",
         ));
     }
+    validate_layout(&file.layout, file.rooms.len())?;
 
     let fuse_size = file.fuse_size.unwrap_or(DEFAULT_FUSE_LIMIT);
 
@@ -527,6 +601,7 @@ fn room_specs_from_file(
         specs: rooms,
         fuse_size,
         token_pricing,
+        layout: file.layout,
     })
 }
 
@@ -765,8 +840,20 @@ fn room_specs_skipping(skip: usize) -> io::Result<ResolvedConfig> {
             ],
             fuse_size: DEFAULT_FUSE_LIMIT,
             token_pricing: Vec::new(),
+            layout: LayoutConfig::default(),
         });
     }
+    room_specs_from_guests(guests, file, inject_shared_mcps, token_pricing)
+}
+
+/// The CLI-guest branch of [`room_specs_skipping`], separated so the optional
+/// `[layout]` table can be exercised without touching process arguments.
+fn room_specs_from_guests(
+    guests: Vec<OsString>,
+    file: Option<RoomFile>,
+    inject_shared_mcps: bool,
+    token_pricing: Vec<TokenPricing>,
+) -> io::Result<ResolvedConfig> {
     if guests.len() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -783,6 +870,10 @@ fn room_specs_skipping(skip: usize) -> io::Result<ResolvedConfig> {
         .enumerate()
         .map(|(index, guest)| RoomSpec::parse(guest, index + 1))
         .collect::<io::Result<_>>()?;
+    let layout = file
+        .as_ref()
+        .map_or_else(LayoutConfig::default, |f| f.layout);
+    validate_layout(&layout, rooms.len())?;
     if let Some(file) = file {
         if inject_shared_mcps {
             add_shared_toolbox(&mut rooms, &file.mcp_servers, &file.opencode_plugins)?;
@@ -795,6 +886,7 @@ fn room_specs_skipping(skip: usize) -> io::Result<ResolvedConfig> {
         specs: rooms,
         fuse_size,
         token_pricing,
+        layout,
     })
 }
 
@@ -1536,6 +1628,11 @@ transport = "raw"
 [[mcp]]
 name = "memory"
 command = "basic-memory"
+
+[layout]
+preset = "main-left"
+main_size = 70
+main = 2
 "#;
         fs::write(&path, initial).unwrap();
 
@@ -1546,6 +1643,9 @@ command = "basic-memory"
         assert!(updated.contains("[[rooms]]"));
         let parsed: RoomFile = toml::from_str(&updated).unwrap();
         assert_eq!(parsed.fuse_size, Some(5));
+        assert_eq!(parsed.layout.preset, LayoutPreset::MainLeft);
+        assert_eq!(parsed.layout.main_size, 70);
+        assert_eq!(parsed.layout.main, 2);
 
         // 0 = unlimited must persist correctly
         persist_fuse_size(&path, 0).unwrap();
@@ -1628,6 +1728,11 @@ capabilities = ["implement"]
 [[mcp]]
 name = "memory"
 command = "basic-memory"
+
+[layout]
+preset = "rows"
+main_size = 40
+main = 1
 "#;
         fs::write(&path, initial).unwrap();
 
@@ -1652,6 +1757,9 @@ command = "basic-memory"
         assert!(updated.contains("capabilities = [\"implement\"]"));
         let parsed: RoomFile = toml::from_str(&updated).unwrap();
         assert!(parsed.rooms[0].allow_control);
+        assert_eq!(parsed.layout.preset, LayoutPreset::Rows);
+        assert_eq!(parsed.layout.main_size, 40);
+        assert_eq!(parsed.layout.main, 1);
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
@@ -1726,5 +1834,107 @@ transport = "raw"
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    const TWO_ROOMS: &str = r#"
+        [[rooms]]
+        command = "claude"
+        transport = "raw"
+
+        [[rooms]]
+        command = "codex"
+        transport = "raw"
+    "#;
+
+    #[test]
+    fn layout_defaults_to_grid_and_parses_every_preset() {
+        let plain = room_specs_from_toml(TWO_ROOMS).unwrap();
+        assert_eq!(plain.layout, LayoutConfig::default());
+        assert_eq!(plain.layout.preset, LayoutPreset::Grid);
+        assert_eq!(plain.layout.main_size, 60);
+        assert_eq!(plain.layout.main, 1);
+
+        for (name, preset) in [
+            ("grid", LayoutPreset::Grid),
+            ("main-left", LayoutPreset::MainLeft),
+            ("main-top", LayoutPreset::MainTop),
+            ("columns", LayoutPreset::Columns),
+            ("rows", LayoutPreset::Rows),
+        ] {
+            let config = room_specs_from_toml(&format!(
+                "{TWO_ROOMS}\n[layout]\npreset = \"{name}\"\nmain_size = 70\nmain = 2\n"
+            ))
+            .unwrap();
+            assert_eq!(config.layout.preset, preset, "{name}");
+            assert_eq!(config.layout.main_size, 70);
+            assert_eq!(config.layout.main, 2);
+        }
+    }
+
+    #[test]
+    fn invalid_layout_is_rejected_with_the_offending_field() {
+        let with_layout = |body: &str| {
+            room_specs_from_toml(&format!("{TWO_ROOMS}\n[layout]\n{body}\n"))
+                .map_err(|error| error.to_string())
+        };
+
+        let error = with_layout("preset = \"diagonal\"")
+            .err()
+            .expect("must fail");
+        assert!(error.contains("diagonal"), "{error}");
+
+        for size in ["0", "100"] {
+            let error = with_layout(&format!("main_size = {size}"))
+                .err()
+                .expect("must fail");
+            assert!(
+                error.contains("main_size") && error.contains(size),
+                "{error}"
+            );
+        }
+
+        let error = with_layout("main = 3").err().expect("must fail");
+        assert!(error.contains("main") && error.contains('3'), "{error}");
+
+        let error = with_layout("gap = 4").err().expect("must fail");
+        assert!(error.contains("gap"), "{error}");
+    }
+
+    #[test]
+    fn cli_guests_honour_the_file_layout() {
+        let file = parse_room_file(&format!(
+            "{TWO_ROOMS}\n[layout]\npreset = \"main-top\"\nmain_size = 75\nmain = 2\n"
+        ))
+        .unwrap();
+        let resolved = room_specs_from_guests(
+            vec![OsString::from("shell:/bin/sh"), OsString::from("raw:codex")],
+            Some(file),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.layout.preset, LayoutPreset::MainTop);
+        assert_eq!(resolved.layout.main_size, 75);
+        assert_eq!(resolved.layout.main, 2);
+
+        let no_file = room_specs_from_guests(
+            vec![OsString::from("shell:/bin/sh"), OsString::from("raw:codex")],
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(no_file.layout, LayoutConfig::default());
+
+        let file = parse_room_file(&format!("{TWO_ROOMS}\n[layout]\nmain = 3\n")).unwrap();
+        let error = room_specs_from_guests(
+            vec![OsString::from("shell:/bin/sh"), OsString::from("raw:codex")],
+            Some(file),
+            false,
+            Vec::new(),
+        )
+        .err()
+        .expect("must fail");
+        assert!(error.to_string().contains("main"), "{error}");
     }
 }
