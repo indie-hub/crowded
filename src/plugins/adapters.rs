@@ -3,7 +3,7 @@
 //! state that tracks what Crowded manages so it can be rolled back cleanly.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -1057,31 +1057,36 @@ fn hook_owner_texts(root: &Path, name: &str, hooks: &AdapterHooks) -> (String, S
 }
 
 /// Tells whether an enabled adapter owns a hook handler in `path`, a
-/// `.claude/settings.local.json` or `.codex/hooks.json` of some workspace. The
-/// adapter must have recorded hooks for that file and event, and the handler
-/// must match one the way disable finds it or carry the adapter's exact env
-/// prefix; a handler written under an older plugin root does not. A plugin without
-/// adapter state has no enabled adapter; unreadable state is an error, so a
-/// caller never drops hooks it cannot account for.
-pub(crate) fn adapter_hook_owner(path: &Path) -> io::Result<impl Fn(&str, &Value) -> bool> {
+/// `.claude/settings.local.json` or `.codex/hooks.json` of some workspace. Only
+/// the state of `plugins`, the plugins the file's adapter handlers name, is
+/// read, so another plugin's broken state never blocks the caller. The adapter
+/// must have recorded hooks for that file and event, and the handler must match
+/// one the way disable finds it, or carry the adapter's exact env prefix and
+/// run only scripts the plugin still ships; a handler written under an older
+/// plugin root does not. A plugin without adapter state has no enabled
+/// adapter; its unreadable state is an error, so a caller never drops hooks it
+/// cannot account for.
+pub(crate) fn adapter_hook_owner(
+    path: &Path,
+    plugins: &BTreeSet<String>,
+) -> io::Result<impl Fn(&str, &Value) -> bool> {
     let mut owned = Vec::new();
     let root = path
         .parent()
         .and_then(Path::parent)
         .unwrap_or(Path::new(""));
-    let installs = root.join(INSTALLS_DIRECTORY);
-    let plugins = match fs::read_dir(&installs) {
-        Ok(plugins) => plugins.collect::<io::Result<Vec<_>>>()?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    for plugin in plugins {
-        let name = plugin.file_name().to_string_lossy().into_owned();
-        let state_path = plugin.path().join(ADAPTER_FILE);
-        if !plugin.path().is_dir() || !state_path.try_exists()? {
+    for name in plugins {
+        // A name that is not a plugin name cannot have adapter state.
+        if validate_name("plugin", name).is_err() {
             continue;
         }
-        let state: AdapterState = serde_json::from_str(&fs::read_to_string(&state_path)?)
+        let state_path = root.join(INSTALLS_DIRECTORY).join(name).join(ADAPTER_FILE);
+        let text = match fs::read_to_string(&state_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let state: AdapterState = serde_json::from_str(&text)
             .map_err(|error| invalid_data(format!("invalid {}: {error}", state_path.display())))?;
         if state.version != ADAPTER_VERSION {
             return Err(invalid_data(format!(
@@ -1094,7 +1099,7 @@ pub(crate) fn adapter_hook_owner(path: &Path) -> io::Result<impl Fn(&str, &Value
             if root.join(&hooks.path) != path {
                 continue;
             }
-            let texts = hook_owner_texts(root, &name, &hooks);
+            let texts = hook_owner_texts(root, name, &hooks);
             for (event, entries) in hooks.entries {
                 for entry in entries {
                     owned.push((event.clone(), entry, texts.clone()));
@@ -1112,7 +1117,7 @@ pub(crate) fn adapter_hook_owner(path: &Path) -> io::Result<impl Fn(&str, &Value
                     root,
                 };
                 owned_event == event
-                    && (has_owner_prefix(handler, &owners)
+                    && ((has_owner_prefix(handler, &owners) && ships_its_scripts(handler, root))
                         || matches!(
                             managed_hook_position(
                                 std::slice::from_ref(handler),
@@ -1122,6 +1127,19 @@ pub(crate) fn adapter_hook_owner(path: &Path) -> io::Result<impl Fn(&str, &Value
                             HookMatch::Found { .. }
                         ))
             })
+    })
+}
+
+/// No command of the handler runs a script missing from the plugin root. An
+/// unreadable path counts as present, so a hook is never dropped on a guess.
+fn ships_its_scripts(handler: &Value, plugin_root: &str) -> bool {
+    let mut commands = Vec::new();
+    collect_hook_commands(handler, &mut commands);
+    commands.into_iter().all(|command| {
+        !matches!(
+            missing_plugin_script(command, Path::new(plugin_root)),
+            Ok(Some(_))
+        )
     })
 }
 

@@ -898,6 +898,12 @@ fn owned_hook_entries(file: &ManagedFile) -> io::Result<Vec<(String, Value)>> {
 /// env prefix (POSIX or PowerShell form) naming a plugin installed under a
 /// `.crowded/plugins/` directory.
 fn is_plugin_adapter_command(command: &str) -> bool {
+    adapter_plugin_name(command).is_some()
+}
+
+/// The plugin an adapter command's root names: the directory right under
+/// `.crowded/plugins/`.
+fn adapter_plugin_name(command: &str) -> Option<String> {
     let command = normalize_separators(command);
     // The quoted root runs up to the next variable of the prefix. Quoting
     // escapes an apostrophe inside it ('"'"' or ''), so the whole segment is
@@ -907,11 +913,10 @@ fn is_plugin_adapter_command(command: &str) -> bool {
         ("$env:CLAUDE_PLUGIN_ROOT='", "'; $env:PLUGIN_ROOT='"),
     ]
     .into_iter()
-    .any(|(start, end)| {
-        command
-            .strip_prefix(start)
-            .and_then(|rest| rest.split_once(end))
-            .is_some_and(|(root, _)| root.contains("/.crowded/plugins/"))
+    .find_map(|(start, end)| {
+        let (root, _) = command.strip_prefix(start)?.split_once(end)?;
+        let (_, plugin) = root.split_once("/.crowded/plugins/")?;
+        Some(plugin.split('/').next().unwrap_or_default().to_owned())
     })
 }
 
@@ -1026,13 +1031,22 @@ fn without_orphaned_adapter_hooks(
     let Some(text) = contents.as_deref() else {
         return Ok(contents);
     };
-    if json_section(path) != Some("hooks")
-        || serde_json::from_str::<Value>(text)
-            .map_or(true, |document| adapter_hook_handlers(&document).is_empty())
-    {
+    if json_section(path) != Some("hooks") {
         return Ok(contents);
     }
-    let owns = crate::plugins::adapter_hook_owner(path)?;
+    let Ok(document) = serde_json::from_str::<Value>(text) else {
+        return Ok(contents);
+    };
+    let mut plugins = BTreeSet::new();
+    for (_, handler) in adapter_hook_handlers(&document) {
+        let mut commands = Vec::new();
+        collect_handler_commands(&handler, &mut commands);
+        plugins.extend(commands.into_iter().filter_map(adapter_plugin_name));
+    }
+    if plugins.is_empty() {
+        return Ok(contents);
+    }
+    let owns = crate::plugins::adapter_hook_owner(path, &plugins)?;
     without_adapter_hooks(Some(text), path, |event, handler| {
         let owned = owns(event, handler);
         if !owned {
@@ -3485,7 +3499,7 @@ export const CrowdedPulse = async () => {
         assert!(session_start_handlers(&settings).contains(&adapter));
 
         // The adapter's own env prefix owns a hook whose script differs from
-        // the recorded one.
+        // the recorded one, but only while the plugin still ships that script.
         let recorded: Value = serde_json::from_str(
             &adapter
                 .to_string()
@@ -3493,6 +3507,19 @@ export const CrowdedPulse = async () => {
         )
         .unwrap();
         write_adapter_state(&root, &recorded, None);
+        resync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&adapter));
+        let script = root.join(".crowded/plugins/example/hooks/codex/sessionstart.mjs");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        add_session_start_handler(&settings, &adapter);
+        resync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+
+        // Another plugin's broken state does not concern this file's hooks.
+        let other = root.join(".crowded/plugins/other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(".crowded-adapters.json"), "not json").unwrap();
         resync(&root).unwrap();
         assert!(session_start_handlers(&settings).contains(&adapter));
 
