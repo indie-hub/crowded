@@ -7,6 +7,11 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.54.1] - 2026-12-02
+
+### Fixed
+- On Windows, `crowded toolbox sync`, `resync` and `remove` now drop a plugin hook whose script the plugin no longer ships, as on macOS and Linux. The plugin directory could be spelled with `\` in one path and `/` in the hook command, so the missing script went unnoticed and the orphaned hook was kept.
+
 ## [0.54.0] - 2026-12-02
 
 ### Changed
