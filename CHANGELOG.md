@@ -14,6 +14,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Codex plugin adapters follow `.agents/plugins/marketplace.json` to the real plugin, as Claude already did. context-mode v2 no longer gets six Codex hooks that run `hooks/codex/*.mjs` scripts the tag does not ship. Run `crowded plugin update context-mode` to replace them.
 - Plugin adapters refuse, before writing anything, a hook that runs a script inside the plugin that does not exist.
 - `crowded toolbox remove` and `crowded toolbox resync` no longer restore plugin-adapter hooks that were recorded in the toolbox's original snapshot of `.claude/settings.local.json` or `.codex/hooks.json`. Adapter hooks follow `crowded plugin enable`/`disable` only.
+- `crowded toolbox sync`, `resync` and `remove` drop plugin-adapter hooks that no enabled adapter recorded in its `.crowded-adapters.json`, such as the v1 context-mode Codex hooks left behind after an update, and print a note for each. Hooks an enabled adapter owns and user hooks are kept; unreadable adapter state is refused rather than guessed.
 
 ## [0.53.0] - 2026-12-01
 

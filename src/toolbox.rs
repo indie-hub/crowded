@@ -331,7 +331,10 @@ fn remove(root: &Path) -> io::Result<usize> {
             (current.as_deref(), json_section(&file.path))
             && managed_json_matches(file, current, section)?
         {
-            match remove_managed_json(file, current, section)? {
+            match without_orphaned_adapter_hooks(
+                remove_managed_json(file, current, section)?,
+                &file.path,
+            )? {
                 Some(contents) => removals.push(Removal::RewriteJson(contents)),
                 None => removals.push(Removal::Delete),
             }
@@ -689,6 +692,22 @@ fn normalize_separators(value: &str) -> String {
     value.replace('\\', "/")
 }
 
+/// Every command of the handler starts with the owner's env prefix, so that
+/// adapter wrote it even when the script it runs is not the recorded one.
+pub(crate) fn has_owner_prefix(handler: &Value, owners: &HookOwners<'_>) -> bool {
+    let prefixes = [
+        normalize_separators(owners.command_prefix),
+        normalize_separators(owners.command_windows_prefix),
+    ];
+    let mut commands = Vec::new();
+    collect_handler_commands(handler, &mut commands);
+    !commands.is_empty()
+        && commands.into_iter().all(|command| {
+            let command = normalize_separators(command);
+            prefixes.iter().any(|prefix| command.starts_with(prefix))
+        })
+}
+
 fn is_owned_hook_command(
     command: &str,
     recorded_scripts: &BTreeSet<String>,
@@ -953,8 +972,13 @@ fn hooks_json_text(document: &Value, path: &Path) -> io::Result<String> {
 /// older snapshot may have been taken while adapter hooks were present; written
 /// back, they would resurrect hooks the adapter has since removed. The text is
 /// kept byte for byte when there is nothing to strip, and a document that held
-/// only adapter hooks becomes "no original file".
-fn without_adapter_hooks(original: Option<&str>, path: &Path) -> io::Result<Option<String>> {
+/// only adapter hooks becomes "no original file". `keep` spares the adapter
+/// handlers it accepts, given their event.
+fn without_adapter_hooks(
+    original: Option<&str>,
+    path: &Path,
+    keep: impl Fn(&str, &Value) -> bool,
+) -> io::Result<Option<String>> {
     let Some(text) = original else {
         return Ok(None);
     };
@@ -966,12 +990,12 @@ fn without_adapter_hooks(original: Option<&str>, path: &Path) -> io::Result<Opti
         return Ok(Some(text.to_owned()));
     };
     let mut changed = false;
-    hooks.retain(|_, handlers| {
+    hooks.retain(|event, handlers| {
         let Some(list) = handlers.as_array_mut() else {
             return true;
         };
         let before = list.len();
-        list.retain(|handler| !is_plugin_adapter_handler(handler));
+        list.retain(|handler| !is_plugin_adapter_handler(handler) || keep(event, handler));
         if list.len() == before {
             return true;
         }
@@ -992,10 +1016,39 @@ fn without_adapter_hooks(original: Option<&str>, path: &Path) -> io::Result<Opti
     hooks_json_text(&document, path).map(Some)
 }
 
+/// Hook file contents without the plugin-adapter handlers no enabled adapter
+/// owns, such as ones left behind by an older adapter version. Other files and
+/// every other handler are kept.
+fn without_orphaned_adapter_hooks(
+    contents: Option<String>,
+    path: &Path,
+) -> io::Result<Option<String>> {
+    let Some(text) = contents.as_deref() else {
+        return Ok(contents);
+    };
+    if json_section(path) != Some("hooks")
+        || serde_json::from_str::<Value>(text)
+            .map_or(true, |document| adapter_hook_handlers(&document).is_empty())
+    {
+        return Ok(contents);
+    }
+    let owns = crate::plugins::adapter_hook_owner(path)?;
+    without_adapter_hooks(Some(text), path, |event, handler| {
+        let owned = owns(event, handler);
+        if !owned {
+            println!(
+                "dropping orphaned plugin hook `{event}` in {}",
+                path.display()
+            );
+        }
+        owned
+    })
+}
+
 /// What restoring or regenerating a file starts from. For hook files the
 /// recorded original never supplies plugin-adapter hooks; the ones live in
-/// the file right now are carried over instead, so an enabled adapter keeps
-/// its hooks and a disabled one does not get them back.
+/// the file right now are carried over instead when an enabled adapter owns
+/// them, so a disabled or orphaned one does not get them back.
 fn snapshot_contents(
     path: &Path,
     original: Option<&str>,
@@ -1004,9 +1057,10 @@ fn snapshot_contents(
     if json_section(path) != Some("hooks") {
         return Ok(original.map(str::to_owned));
     }
-    let base = without_adapter_hooks(original, path)?;
+    let base = without_adapter_hooks(original, path, |_, _| false)?;
+    let live = without_orphaned_adapter_hooks(live.map(str::to_owned), path)?;
     let live = live
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|document| adapter_hook_handlers(&document))
         .unwrap_or_default();
     if live.is_empty() {
@@ -1168,7 +1222,10 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
                 (current.as_deref(), json_section(&file.path))
                 && managed_json_matches(file, current_str, section)?
             {
-                match remove_managed_json(file, current_str, section)? {
+                match without_orphaned_adapter_hooks(
+                    remove_managed_json(file, current_str, section)?,
+                    &file.path,
+                )? {
                     Some(contents) => Removal::RewriteJson(contents),
                     None => Removal::Delete,
                 }
@@ -1220,7 +1277,7 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
         // Plugin-adapter hooks are never the user's original content, even
         // when an older state recorded them as such.
         let original = if json_section(&path) == Some("hooks") {
-            without_adapter_hooks(original, &path)?
+            without_adapter_hooks(original, &path, |_, _| false)?
         } else {
             original.map(str::to_owned)
         };
@@ -1243,6 +1300,7 @@ fn build_plan(root: &Path, force: bool) -> io::Result<ToolboxState> {
                     // and let the generator reject anything unusable.
                     Err(_) => Some(current.to_owned()),
                 };
+                let base = without_orphaned_adapter_hooks(base, &path)?;
                 generate(
                     target,
                     base.as_deref(),
@@ -3312,6 +3370,148 @@ export const CrowdedPulse = async () => {
         }]})
     }
 
+    /// Records `handler` as the example plugin's enabled `SessionStart` hook,
+    /// written under `plugin_root` when given.
+    fn write_adapter_state(root: &Path, handler: &Value, plugin_root: Option<&Path>) {
+        let plugin = root.join(".crowded/plugins/example");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join(".crowded-adapters.json"),
+            serde_json::json!({
+                "version": 1,
+                "links": [],
+                "hooks": [{
+                    "path": ".claude/settings.local.json",
+                    "entries": {"SessionStart": [handler]},
+                    "plugin_root": plugin_root
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_claude_codex_rooms(root: &Path) {
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(
+            root.join("crowded.toml"),
+            r#"
+                [[rooms]]
+                command = "claude"
+                transport = "raw"
+
+                [[rooms]]
+                command = "codex"
+                transport = "raw"
+            "#,
+        )
+        .unwrap();
+    }
+
+    fn add_session_start_handler(path: &Path, handler: &Value) {
+        let mut live: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        live["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(handler.clone());
+        fs::write(path, serde_json::to_string_pretty(&live).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn orphaned_plugin_hooks_are_dropped_and_user_hooks_kept() {
+        let root = test_directory();
+        write_claude_codex_rooms(&root);
+        let settings = root.join(".claude/settings.local.json");
+        let user = serde_json::json!({"hooks": [{"type": "command", "command": "echo user"}]});
+        let orphan = adapter_handler(&root);
+        fs::write(
+            &settings,
+            serde_json::json!({"hooks": {"SessionStart": [user.clone(), orphan.clone()]}})
+                .to_string(),
+        )
+        .unwrap();
+
+        // No plugin has adapter state, so the adapter-prefixed hook is an orphan.
+        sync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&orphan));
+        assert!(session_start_handlers(&settings).contains(&user));
+
+        add_session_start_handler(&settings, &orphan);
+        resync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&orphan));
+        assert!(session_start_handlers(&settings).contains(&user));
+
+        // An adapter now enabled under another plugin root does not own a
+        // hook written under the old one.
+        let subplugin = root.join(".crowded/plugins/example/plugins/claude-code");
+        let current: Value = serde_json::from_str(&orphan.to_string().replace(
+            ".crowded/plugins/example",
+            ".crowded/plugins/example/plugins/claude-code",
+        ))
+        .unwrap();
+        write_adapter_state(&root, &current, Some(&subplugin));
+        add_session_start_handler(&settings, &orphan);
+        resync(&root).unwrap();
+        assert!(!session_start_handlers(&settings).contains(&orphan));
+
+        add_session_start_handler(&settings, &orphan);
+        remove(&root).unwrap();
+        assert_eq!(session_start_handlers(&settings), vec![user]);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_hooks_an_enabled_adapter_owns_are_kept() {
+        let root = test_directory();
+        write_claude_codex_rooms(&root);
+        let settings = root.join(".claude/settings.local.json");
+        let user = serde_json::json!({"hooks": [{"type": "command", "command": "echo user"}]});
+        let adapter = adapter_handler(&root);
+        write_adapter_state(&root, &adapter, None);
+        fs::write(
+            &settings,
+            serde_json::json!({"hooks": {"SessionStart": [user.clone(), adapter.clone()]}})
+                .to_string(),
+        )
+        .unwrap();
+
+        sync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+        resync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+        add_session_start_handler(&settings, &serde_json::json!({"hooks": []}));
+        resync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+
+        // The adapter's own env prefix owns a hook whose script differs from
+        // the recorded one.
+        let recorded: Value = serde_json::from_str(
+            &adapter
+                .to_string()
+                .replace("sessionstart.mjs", "session-start.mjs"),
+        )
+        .unwrap();
+        write_adapter_state(&root, &recorded, None);
+        resync(&root).unwrap();
+        assert!(session_start_handlers(&settings).contains(&adapter));
+
+        // Unreadable adapter state refuses instead of dropping the hook.
+        let state = root.join(".crowded/plugins/example/.crowded-adapters.json");
+        fs::write(&state, "not json").unwrap();
+        let error = resync(&root).unwrap_err();
+        assert!(error.to_string().contains("invalid"), "{error}");
+        assert!(session_start_handlers(&settings).contains(&adapter));
+        write_adapter_state(&root, &adapter, None);
+
+        remove(&root).unwrap();
+        let handlers = session_start_handlers(&settings);
+        assert!(handlers.contains(&adapter));
+        assert!(handlers.contains(&user));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn session_start_handlers(path: &Path) -> Vec<Value> {
         let document: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         document["hooks"]["SessionStart"]
@@ -3353,6 +3553,7 @@ export const CrowdedPulse = async () => {
         let settings = root.join(".claude/settings.local.json");
         let user = serde_json::json!({"hooks": [{"type": "command", "command": "echo user"}]});
         let adapter = adapter_handler(&root);
+        write_adapter_state(&root, &adapter, None);
         fs::write(
             &settings,
             serde_json::to_string_pretty(&serde_json::json!({
@@ -3385,6 +3586,7 @@ export const CrowdedPulse = async () => {
             .unwrap()
             .retain(|handler| handler != &adapter);
         fs::write(&settings, serde_json::to_string_pretty(&live).unwrap()).unwrap();
+        fs::remove_dir_all(root.join(".crowded/plugins")).unwrap();
         resync(&root).unwrap();
         assert!(!session_start_handlers(&settings).contains(&adapter));
         remove(&root).unwrap();

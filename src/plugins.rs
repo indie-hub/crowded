@@ -2,6 +2,8 @@
 
 mod adapters;
 
+pub(crate) use adapters::adapter_hook_owner;
+
 use std::{
     collections::BTreeSet,
     env,
