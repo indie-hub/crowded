@@ -671,9 +671,14 @@ fn adapted_hooks(
 /// does not ship. Such a hook would fail on every event, so it is never written.
 /// The env prefix names the root itself, which always exists.
 fn missing_plugin_script(command: &str, plugin_root: &Path) -> io::Result<Option<PathBuf>> {
-    let root = plugin_root.to_string_lossy();
-    let mut rest = command;
-    while let Some(start) = rest.find(root.as_ref()) {
+    // Windows `Path::join` keeps the separators already in each component, so
+    // the same directory can be spelled with `\` in one place and `/` in
+    // another (install root from two joins vs a hook command from one join).
+    // Compare in one spelling; both separators are one byte so indices line up.
+    let root = plugin_root.to_string_lossy().replace('\\', "/");
+    let command = command.replace('\\', "/");
+    let mut rest = command.as_str();
+    while let Some(start) = rest.find(root.as_str()) {
         let quote = rest[..start]
             .chars()
             .next_back()
@@ -1645,6 +1650,22 @@ mod tests {
         let sibling = format!("{prefix}node {plugin_text}-other/run.mjs");
         assert!(missing_plugin_script(&sibling, &plugin).unwrap().is_none());
         let missing = format!("{prefix}node {plugin_text}/gone.mjs --flag");
+        assert_eq!(
+            missing_plugin_script(&missing, &plugin).unwrap(),
+            Some(plugin.join("gone.mjs"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_plugin_script_matches_across_separator_spellings() {
+        // Windows `Path::join` keeps separators in components, so the same dir
+        // can be spelled with `\` in the command and `/` in `plugin_root`.
+        let root = fixture_root();
+        let plugin = root.join("plugin");
+        fs::create_dir_all(&plugin).unwrap();
+        let backslash_root = plugin.display().to_string().replace('/', "\\");
+        let missing = format!("node {backslash_root}/gone.mjs");
         assert_eq!(
             missing_plugin_script(&missing, &plugin).unwrap(),
             Some(plugin.join("gone.mjs"))
