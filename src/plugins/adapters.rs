@@ -363,13 +363,16 @@ pub(super) fn adapter_plan(root: &Path, name: &str) -> io::Result<AdapterState> 
         // manifest still declares hooks for scripts v2 no longer ships, so the
         // Codex marketplace wins whenever it exists. Without a marketplace the
         // root layout stays in use.
+        let root_declares_hooks = root_manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.hooks.is_some());
         let selected_root = if is_codex {
-            marketplace_plugin_root(&installed, name, CODEX_MARKETPLACE)?
+            marketplace_plugin_root(&installed, name, CODEX_MARKETPLACE, root_declares_hooks)?
         } else if root_manifest
             .as_ref()
             .is_some_and(|manifest| manifest.hooks.is_none())
         {
-            marketplace_plugin_root(&installed, name, CLAUDE_MARKETPLACE)?
+            marketplace_plugin_root(&installed, name, CLAUDE_MARKETPLACE, root_declares_hooks)?
         } else {
             None
         };
@@ -512,14 +515,24 @@ fn safe_plugin_dir(installed: &Path, relative: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// A marketplace URL and an install source name the same repository when they
+/// differ only by one trailing slash and one trailing `.git`.
+fn trimmed_repository(source: &str) -> &str {
+    let trimmed = source.strip_suffix('/').unwrap_or(source);
+    trimmed.strip_suffix(".git").unwrap_or(trimmed)
+}
+
 /// The plugin root a vendor marketplace (`.claude-plugin/marketplace.json` or
 /// `.agents/plugins/marketplace.json`) declares. A missing marketplace means
 /// "keep the old root layout"; a present one must name exactly one matching
-/// plugin with a contained local source, or planning fails loudly.
+/// plugin with a contained local source, or planning fails loudly. A URL source
+/// naming the installed repository also keeps the root layout when that root
+/// declares hooks.
 fn marketplace_plugin_root(
     installed: &Path,
     name: &str,
     marketplace: &str,
+    root_declares_hooks: bool,
 ) -> io::Result<Option<PathBuf>> {
     if !installed.join(marketplace).try_exists()? {
         return Ok(None);
@@ -543,9 +556,25 @@ fn marketplace_plugin_root(
     let local = source
         .get("source")
         .is_none_or(|kind| kind.as_str() == Some("local"));
+    let remote_url = source
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|kind| *kind == "url")
+        .and_then(|_| source.get("url").and_then(Value::as_str));
+    let record_source = if root_declares_hooks && remote_url.is_some() {
+        Some(load_record(installed)?.source)
+    } else {
+        None
+    };
+    let same_repository = record_source
+        .as_deref()
+        .zip(remote_url)
+        .is_some_and(|(record, url)| trimmed_repository(url) == trimmed_repository(record));
     let path = match source {
         Value::String(path) => Some(path.as_str()),
         Value::Object(_) if local => source.get("path").and_then(Value::as_str),
+        // A URL source naming the installed repo is stale metadata; ref is ignored because the pin decides the revision.
+        Value::Object(_) if same_repository => return Ok(None),
         _ => None,
     }
     .ok_or_else(|| {
@@ -1449,6 +1478,47 @@ mod tests {
         installed
     }
 
+    fn write_url_record(installed: &Path, name: &str) {
+        fs::write(
+            installed.join(".crowded-install.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"2.2.4\"\nsource = \"https://github.com/DietrichGebert/ponytail.git\"\nrevision = \"fixture\"\nskills = []\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A Codex marketplace with an arbitrary source shape, a matching install
+    /// record, and a root Codex hook file whose script exists in the root.
+    fn codex_marketplace_fixture(root: &Path, name: &str, source: Value) -> PathBuf {
+        let installed = v2_fixture(root, name);
+        write_url_record(&installed, name);
+        write_json(
+            &installed.join(".agents/plugins/marketplace.json"),
+            &serde_json::json!({
+                "name": name,
+                "plugins": [{"name": name, "source": source}]
+            }),
+        );
+        write_json(
+            &installed.join(".codex-plugin/plugin.json"),
+            &serde_json::json!({
+                "name": name,
+                "version": "2.2.4",
+                "hooks": "./hooks/codex.json"
+            }),
+        );
+        write_json(
+            &installed.join("hooks/codex.json"),
+            &serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command",
+                "command": "node \"${PLUGIN_ROOT}/hook.mjs\" --agent codex"
+            }]}]}}),
+        );
+        fs::write(installed.join("hook.mjs"), "").unwrap();
+        installed
+    }
+
     #[test]
     fn marketplace_entry_becomes_the_claude_plugin_root() {
         let root = fixture_root();
@@ -1565,6 +1635,123 @@ mod tests {
         disable_adapters(&root, "example").unwrap();
         assert!(!root.join(".codex/hooks.json").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_url_marketplace_source_uses_root_hooks() {
+        let root = fixture_root();
+        let installed = codex_marketplace_fixture(
+            &root,
+            "example",
+            serde_json::json!({
+                "source": "url",
+                "url": "https://github.com/DietrichGebert/ponytail.git",
+                "ref": "main"
+            }),
+        );
+
+        let plan = adapter_plan(&root, "example").unwrap();
+        let codex = plan
+            .hooks
+            .iter()
+            .find(|hooks| hooks.path == Path::new(".codex/hooks.json"))
+            .unwrap();
+        assert_eq!(codex.plugin_root.as_deref(), Some(installed.as_path()));
+        let commands = hook_commands(&codex.entries).join(" ").replace('\\', "/");
+        assert!(
+            commands.contains(&format!(
+                "{}/hook.mjs",
+                installed.display().to_string().replace('\\', "/")
+            )),
+            "{commands}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_url_marketplace_source_with_hookless_root_manifest_is_refused() {
+        let root = fixture_root();
+        let installed = codex_marketplace_fixture(
+            &root,
+            "example",
+            serde_json::json!({
+                "source": "url",
+                "url": "https://github.com/DietrichGebert/ponytail.git"
+            }),
+        );
+        write_json(
+            &installed.join(".codex-plugin/plugin.json"),
+            &serde_json::json!({"name": "example", "version": "2.2.4", "skills": "./skills/"}),
+        );
+
+        let error = adapter_plan(&root, "example").err().unwrap();
+        assert!(
+            error.to_string().contains("needs a local source path"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_different_marketplace_url_is_refused() {
+        let root = fixture_root();
+        codex_marketplace_fixture(
+            &root,
+            "example",
+            serde_json::json!({"source": "url", "url": "https://example.invalid/different.git"}),
+        );
+
+        let error = adapter_plan(&root, "example").err().unwrap();
+        assert!(
+            error.to_string().contains("needs a local source path"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_non_local_marketplace_sources_are_refused() {
+        for source in [
+            serde_json::json!({"source": "github", "url": "https://github.com/DietrichGebert/ponytail.git"}),
+            serde_json::json!({"url": "https://github.com/DietrichGebert/ponytail.git"}),
+            serde_json::json!({"source": "url"}),
+        ] {
+            let root = fixture_root();
+            codex_marketplace_fixture(&root, "example", source);
+            let error = adapter_plan(&root, "example").err().unwrap();
+            assert!(
+                error.to_string().contains("needs a local source path"),
+                "{error}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn marketplace_url_matches_the_install_record_after_trimming() {
+        for url in [
+            "https://github.com/DietrichGebert/ponytail",
+            "https://github.com/DietrichGebert/ponytail.git/",
+        ] {
+            let root = fixture_root();
+            let installed = codex_marketplace_fixture(
+                &root,
+                "example",
+                serde_json::json!({"source": "url", "url": url}),
+            );
+            let plan = adapter_plan(&root, "example").unwrap();
+            let codex = plan
+                .hooks
+                .iter()
+                .find(|hooks| hooks.path == Path::new(".codex/hooks.json"))
+                .unwrap();
+            assert_eq!(
+                codex.plugin_root.as_deref(),
+                Some(installed.as_path()),
+                "{url}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
