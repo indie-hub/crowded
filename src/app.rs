@@ -8,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use crossterm::{
     cursor::{Hide, Show},
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -22,7 +23,7 @@ use ratatui::{
     Terminal,
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Text},
     widgets::{Block, Clear, Paragraph, Wrap},
 };
@@ -41,7 +42,7 @@ use crate::{
     },
     mailroom::Mailroom,
     native_route::{self, NativeRouter, NoticeSeverity},
-    pane::{self, Pane},
+    pane::{self, Pane, Selection, SelectionCell, selected_text},
     room_detail::{DetailEvent, RoomDetail, apply_detail_event, collect_detail},
 };
 
@@ -264,13 +265,15 @@ pub(crate) fn schedule_cost_collection(
     });
     true
 }
-// Button-event reporting (`?1000h`) plus SGR encoding (`?1006h`), and
-// deliberately not `?1002h`/`?1003h`. Crossterm's `EnableMouseCapture` turns
-// drag and any-motion reporting on as well; Crowded reads neither, but the
-// parent terminal still delivers a motion report for every pointer movement,
-// which competes with the wheel reports we do care about.
-const ENABLE_WHEEL_REPORTING: &[u8] = b"\x1b[?1000h\x1b[?1006h";
-const DISABLE_WHEEL_REPORTING: &[u8] = b"\x1b[?1006l\x1b[?1000l";
+// Button events (`?1000h`), SGR encoding (`?1006h`) and motion while a button
+// is held (`?1002h`) are enough for wheel routing and drag selection. Any-motion
+// reporting (`?1003h`) stays off: idle pointer movement would flood the queue
+// with events Crowded never uses.
+const ENABLE_WHEEL_REPORTING: &[u8] = b"\x1b[?1000h\x1b[?1006h\x1b[?1002h";
+const DISABLE_WHEEL_REPORTING: &[u8] = b"\x1b[?1002l\x1b[?1006l\x1b[?1000l";
+
+// OSC 52 has no acknowledgement. Nothing here claims the paste succeeded.
+const CLIPBOARD_LIMIT: usize = 100 * 1024;
 
 // Upper bound on reports discarded per gesture, so a terminal that never stops
 // reporting cannot starve rendering.
@@ -303,13 +306,17 @@ fn is_wheel(event: &Event) -> Option<MouseEventKind> {
 /// one report per notch is unaffected. Draining stops at the first event that is
 /// not the same wheel direction; that event is handed back through `stashed` so
 /// the next iteration sees it rather than dropping it.
-fn drain_wheel_burst(kind: MouseEventKind, stashed: &mut VecDeque<Event>) -> io::Result<usize> {
+fn drain_wheel_burst<E: EventSource>(
+    kind: MouseEventKind,
+    stashed: &mut VecDeque<Event>,
+    events: &mut E,
+) -> io::Result<usize> {
     let mut drained = 0;
     while drained < WHEEL_DRAIN_CEILING {
-        if !event::poll(Duration::ZERO)? {
+        if !events.poll(Duration::ZERO)? {
             break;
         }
-        let event = event::read()?;
+        let event = events.read()?;
         if is_wheel(&event) != Some(kind) {
             stashed.push_back(event);
             break;
@@ -317,6 +324,101 @@ fn drain_wheel_burst(kind: MouseEventKind, stashed: &mut VecDeque<Event>) -> io:
         drained += 1;
     }
     Ok(drained)
+}
+
+/// Collapse queued left-button drag reports into the one the caller acts on.
+/// Stops at the first event that is not a drag, so a release or wheel event is
+/// never swallowed by coalescing.
+fn drain_drag_burst<E: EventSource>(
+    mut current: MouseEvent,
+    events: &mut E,
+    stashed: &mut VecDeque<Event>,
+) -> io::Result<MouseEvent> {
+    let mut drained = 0;
+    while drained < WHEEL_DRAIN_CEILING {
+        if !events.poll(Duration::ZERO)? {
+            break;
+        }
+        match events.read()? {
+            Event::Mouse(mouse)
+                if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left)) =>
+            {
+                current = mouse;
+                drained += 1;
+            }
+            other => {
+                stashed.push_back(other);
+                break;
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Finds a room pane whose drawable interior contains a crossterm mouse cell.
+/// Crossterm reports mouse coordinates zero-based, like the render buffer.
+fn pane_at(areas: &[Rect], column: u16, row: u16) -> Option<usize> {
+    let (x, y) = (column, row);
+    areas.iter().position(|area| {
+        pane_has_parser_viewport(*area)
+            && x > area.x
+            && y > area.y
+            && x < area.x.saturating_add(area.width).saturating_sub(1)
+            && y < area.y.saturating_add(area.height).saturating_sub(1)
+    })
+}
+
+/// Converts a terminal cell into a pane-local screen cell, clamped to the pane.
+fn cell_in_pane(area: Rect, column: u16, row: u16, screen: (u16, u16)) -> SelectionCell {
+    let (rows, cols) = screen;
+    let x = column.saturating_sub(area.x.saturating_add(1));
+    let y = row.saturating_sub(area.y.saturating_add(1));
+    SelectionCell {
+        row: y.min(rows.saturating_sub(1)),
+        col: x.min(cols.saturating_sub(1)),
+    }
+}
+
+fn highlight_selection(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    selection: &Selection,
+    screen: (u16, u16),
+) {
+    let (start, end) = selection.ordered();
+    let (rows, cols) = screen;
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let last_row = rows.saturating_sub(1);
+    let last_col = cols.saturating_sub(1);
+    for row in start.row.min(last_row)..=end.row.min(last_row) {
+        let from = if row == start.row { start.col } else { 0 };
+        let to = if row == end.row { end.col } else { last_col };
+        for col in from..=to.min(last_col) {
+            let x = area.x.saturating_add(1).saturating_add(col);
+            let y = area.y.saturating_add(1).saturating_add(row);
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
+
+/// Writes the OSC 52 clipboard sequence. The returned flag says the payload
+/// was capped; no return value says anything about the receiving terminal.
+fn copy_to_clipboard(text: &str, out: &mut dyn Write) -> io::Result<bool> {
+    let bytes = text.as_bytes();
+    let truncated = bytes.len() > CLIPBOARD_LIMIT;
+    let payload = if truncated {
+        &bytes[..CLIPBOARD_LIMIT]
+    } else {
+        bytes
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    write!(out, "\x1b]52;c;{}\x07", encoded)?;
+    out.flush()?;
+    Ok(truncated)
 }
 
 // Longest parameter run held before deciding this is not a report after all.
@@ -3819,6 +3921,7 @@ pub(crate) fn run_loop<B, E, D>(
     resumed: &[bool],
     room_count: usize,
     layout: &LayoutConfig,
+    clipboard: &mut dyn Write,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     B: Backend,
@@ -3832,6 +3935,7 @@ where
         .collect::<Vec<_>>();
     let mut focused = 0;
     let mut input_mode = InputMode::Normal;
+    let mut selection: Option<Selection> = None;
     // How far the mailroom popup is scrolled. Reset whenever it opens; the
     // notice history itself is kept on open and cleared on dismiss, so the
     // failures the status row points at are still there to scroll to.
@@ -3900,6 +4004,7 @@ where
             break;
         }
         let now = Instant::now();
+        let previous_outputs = last_output.to_vec();
         let mut input_ready = vec![false; room_count];
         run_rooms_iteration(
             doorbell,
@@ -3928,6 +4033,15 @@ where
             layout,
             now,
         )?;
+
+        // New output in the selected pane changes the displayed viewport, so a
+        // highlight kept from before it would no longer describe the text.
+        let output_changed = selection
+            .as_ref()
+            .is_some_and(|current| previous_outputs[current.pane] != last_output[current.pane]);
+        if output_changed {
+            selection = None;
+        }
 
         // Drain any completed background results without blocking.
         while let Ok((index, (refreshed, cost))) = cost_rx.try_recv() {
@@ -4035,6 +4149,12 @@ where
                 } else {
                     // At absurdly small sizes, draw only the safe outer border.
                     frame.render_widget(block, *area);
+                }
+                if let Some(current) = selection
+                    && current.pane == index
+                {
+                    let screen = pane.screen().size();
+                    highlight_selection(frame.buffer_mut(), *area, &current, screen);
                 }
             }
 
@@ -4273,7 +4393,7 @@ where
         if let Some(event) = next_event {
             // One notch, one scroll action, however many times it was reported.
             if let Some(kind) = is_wheel(&event) {
-                drain_wheel_burst(kind, &mut stashed_events)?;
+                drain_wheel_burst(kind, &mut stashed_events, events)?;
             }
             match event {
                 Event::Key(key)
@@ -4499,7 +4619,12 @@ where
                             }
                         }
                         InputMode::Normal => {
-                            if key.code == KeyCode::Char('w')
+                            if key.code == KeyCode::Esc
+                                && key.kind == KeyEventKind::Press
+                                && selection.is_some()
+                            {
+                                selection = None;
+                            } else if key.code == KeyCode::Char('w')
                                 && key.modifiers == KeyModifiers::CONTROL
                                 && key.kind == KeyEventKind::Press
                             {
@@ -4524,6 +4649,9 @@ where
                                     let rows = panes[focused].visible_height();
                                     panes[focused].scroll_up(rows);
                                 }
+                                if selection.is_some_and(|s| s.pane == focused) {
+                                    selection = None;
+                                }
                             } else if key.code == KeyCode::PageDown
                                 && key.kind == KeyEventKind::Press
                             {
@@ -4532,6 +4660,9 @@ where
                                 } else {
                                     let rows = panes[focused].visible_height();
                                     panes[focused].scroll_down(rows);
+                                }
+                                if selection.is_some_and(|s| s.pane == focused) {
+                                    selection = None;
                                 }
                             } else if panes[focused].is_online() {
                                 if let Some((message, severity)) =
@@ -4638,6 +4769,7 @@ where
                     for (pane, size) in panes.iter_mut().zip(pane_sizes.iter()) {
                         pane.resize(*size)?;
                     }
+                    selection = None;
                 }
                 // Wheel routing depends on whether the focused pane is in
                 // alternate-screen mode: primary screen scrolls parent
@@ -4654,26 +4786,103 @@ where
                             _ => {}
                         }
                     } else if matches!(&input_mode, InputMode::Normal) {
-                        if panes[focused].is_alternate_screen() {
-                            match mouse.kind {
-                                MouseEventKind::ScrollUp => {
-                                    let _ = panes[focused].forward_wheel(true);
+                        let terminal_area: Rect = terminal
+                            .size()
+                            .map_err(|error| io::Error::other(error.to_string()))?
+                            .into();
+                        let (rooms, _, _) = content_areas(terminal_area);
+                        let areas = layout_areas(rooms, room_count, layout);
+                        let mut wheel_changed_view = false;
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if let Some(index) = pane_at(&areas, mouse.column, mouse.row) {
+                                    let screen = panes[index].screen().size();
+                                    let cell =
+                                        cell_in_pane(areas[index], mouse.column, mouse.row, screen);
+                                    selection = Some(Selection {
+                                        pane: index,
+                                        anchor: cell,
+                                        cursor: cell,
+                                    });
                                 }
-                                MouseEventKind::ScrollDown => {
-                                    let _ = panes[focused].forward_wheel(false);
-                                }
-                                _ => {}
                             }
-                        } else {
-                            match mouse.kind {
-                                MouseEventKind::ScrollUp => {
+                            MouseEventKind::Drag(MouseButton::Left) if selection.is_some() => {
+                                let mouse = drain_drag_burst(mouse, events, &mut stashed_events)?;
+                                if let Some(current) = selection.as_mut() {
+                                    let screen = panes[current.pane].screen().size();
+                                    current.cursor = cell_in_pane(
+                                        areas[current.pane],
+                                        mouse.column,
+                                        mouse.row,
+                                        screen,
+                                    );
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) if selection.is_some() => {
+                                if let Some(current) = selection {
+                                    let screen = panes[current.pane].screen().size();
+                                    let released = cell_in_pane(
+                                        areas[current.pane],
+                                        mouse.column,
+                                        mouse.row,
+                                        screen,
+                                    );
+                                    if released == current.anchor
+                                        && current.cursor == current.anchor
+                                    {
+                                        selection = None;
+                                    } else {
+                                        let ended = Selection {
+                                            cursor: released,
+                                            ..current
+                                        };
+                                        let text = selected_text(&mut panes[ended.pane], &ended);
+                                        if !text.is_empty() {
+                                            match copy_to_clipboard(&text, clipboard) {
+                                                Ok(truncated) => {
+                                                    let suffix = if truncated {
+                                                        " (truncated at 100 KB)"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    notice.push(
+                                                        format!(
+                                                            "copied {} chars{suffix}",
+                                                            text.chars().count()
+                                                        ),
+                                                        NoticeSeverity::Info,
+                                                    );
+                                                }
+                                                Err(error) => notice.push(
+                                                    format!("clipboard write refused: {error}"),
+                                                    NoticeSeverity::Failure,
+                                                ),
+                                            }
+                                        }
+                                        selection = Some(ended);
+                                    }
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if panes[focused].is_alternate_screen() {
+                                    let _ = panes[focused].forward_wheel(true);
+                                } else {
                                     panes[focused].scroll_up(WHEEL_SCROLL_STEP);
                                 }
-                                MouseEventKind::ScrollDown => {
+                                wheel_changed_view = true;
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if panes[focused].is_alternate_screen() {
+                                    let _ = panes[focused].forward_wheel(false);
+                                } else {
                                     panes[focused].scroll_down(WHEEL_SCROLL_STEP);
                                 }
-                                _ => {}
+                                wheel_changed_view = true;
                             }
+                            _ => {}
+                        }
+                        if wheel_changed_view && selection.is_some_and(|s| s.pane == focused) {
+                            selection = None;
                         }
                     }
                 }
@@ -4817,6 +5026,7 @@ fn run_rooms(
         &resumed,
         room_count,
         &layout,
+        &mut io::stdout(),
     )
 }
 

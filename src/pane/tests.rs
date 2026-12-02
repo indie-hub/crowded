@@ -8633,9 +8633,13 @@ await handler($, { cwd, isInteractive: true }, async (e) => e);
 mod production_loop {
     use super::*;
     use crate::app::{DoorbellSource, EventSource, Notices};
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use crate::pane::{Selection, SelectionCell, selected_text};
+    use base64::Engine as _;
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
     use std::{
         collections::VecDeque,
         fs, io,
@@ -8765,6 +8769,7 @@ mod production_loop {
             &[false, false],
             2,
             &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -8819,6 +8824,7 @@ mod production_loop {
             &[false, false],
             2,
             &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -8927,6 +8933,7 @@ mod production_loop {
             &[true, true],
             2,
             &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -9094,6 +9101,7 @@ mod production_loop {
             &[true, true],
             2,
             &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -9224,6 +9232,7 @@ mod production_loop {
             &[true, true, true],
             3,
             &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -9237,6 +9246,325 @@ mod production_loop {
             panes[0].visible_width(),
             panes[2].visible_width()
         );
+    }
+
+    fn selection_size() -> PtySize {
+        PtySize {
+            rows: 21,
+            cols: 42,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    fn mouse(col: u16, row: u16, kind: MouseEventKind) -> Event {
+        // Crossterm reports zero-based terminal coordinates; SGR sends one-based.
+        Event::Mouse(MouseEvent {
+            kind,
+            column: col + 1,
+            row: row + 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn osc52(text: &str) -> Vec<u8> {
+        format!(
+            "\x1b]52;c;{}\x07",
+            base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+        )
+        .into_bytes()
+    }
+
+    fn run_selection(seed: &[u8], steps: Vec<Event>) -> (Vec<u8>, Terminal<TestBackend>) {
+        let root = tempfile::tempdir().unwrap();
+        let (mut pane, _) = pane_with_capture(21, 42);
+        pane.parser.process(seed);
+        let mut panes = vec![pane];
+        let mut router = None;
+        let mut codex = vec![None];
+        let environments = vec![GuestEnvironment::new([])];
+        let now = Instant::now();
+        let mut spawned_at = vec![now];
+        let mut last_output = vec![None];
+        let mut pane_sizes = vec![selection_size()];
+        let mut notice = Notices::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut events = ScriptedEvents::new(steps);
+        let mut doorbell = SilentDoorbell::new(root.path().join("doorbell.sock"));
+        let mut clipboard = Vec::new();
+        crate::app::run_loop(
+            &mut terminal,
+            &mut events,
+            &mut doorbell,
+            &mut panes,
+            &mut router,
+            &mut codex,
+            &environments,
+            &mut spawned_at,
+            &mut last_output,
+            &mut pane_sizes,
+            &[],
+            100,
+            &mut notice,
+            &[true],
+            1,
+            &crate::config::LayoutConfig::default(),
+            &mut clipboard,
+        )
+        .unwrap();
+        (clipboard, terminal)
+    }
+
+    #[test]
+    fn synthetic_drag_selects_one_pane_and_writes_exact_osc52_bytes() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(3, 1, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(3, 1, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcdefghij\nklmn"));
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buffer
+                .cell((1, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn reversed_drag_normalises_the_same_selection() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, _) = run_selection(
+            seed,
+            vec![
+                mouse(3, 1, MouseEventKind::Down(MouseButton::Left)),
+                mouse(1, 0, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(1, 0, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcdefghij\nklmn"));
+    }
+
+    #[test]
+    fn drag_beyond_pane_border_clamps_to_the_origin_pane() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, _) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(60, 0, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(60, 0, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcdefghij"));
+    }
+
+    #[test]
+    fn click_without_drag_clears_and_does_not_copy() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(1, 0, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert!(clipboard.is_empty(), "a click must not write OSC 52");
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn wheel_after_a_selection_clears_the_highlight() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
+                mouse(1, 0, MouseEventKind::ScrollUp),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcd"));
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn resize_after_a_selection_clears_the_highlight() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
+                Event::Resize(80, 24),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcd"));
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn escape_clears_the_selection_highlight() {
+        let seed = b"abcdefghij\r\nklmnopqrst\r\nuvwxyz1234\r\n";
+        let (clipboard, terminal) = run_selection(
+            seed,
+            vec![
+                mouse(1, 0, MouseEventKind::Down(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Drag(MouseButton::Left)),
+                mouse(3, 0, MouseEventKind::Up(MouseButton::Left)),
+                key(KeyCode::Esc, KeyModifiers::NONE),
+                key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ],
+        );
+        assert_eq!(clipboard, osc52("bcd"));
+        let buffer = terminal.backend().buffer();
+        assert!(
+            !buffer
+                .cell((2, 1))
+                .unwrap()
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn selection_joins_soft_wraps_but_keeps_hard_newlines() {
+        let mut pane = scroll_fixture(3, 42);
+        let seed = format!("{}B\r\nC", "A".repeat(42));
+        pane.parser.process(seed.as_bytes());
+        let selection = Selection {
+            pane: 0,
+            anchor: SelectionCell { row: 0, col: 0 },
+            cursor: SelectionCell { row: 2, col: 0 },
+        };
+        assert_eq!(
+            selected_text(&mut pane, &selection),
+            format!("{}B\nC", "A".repeat(42))
+        );
+    }
+
+    #[test]
+    fn selection_preserves_wide_and_combining_characters() {
+        let mut pane = scroll_fixture(2, 10);
+        pane.parser.process("a中\u{0301}z\r\n".as_bytes());
+        let selection = Selection {
+            pane: 0,
+            anchor: SelectionCell { row: 0, col: 0 },
+            cursor: SelectionCell { row: 0, col: 3 },
+        };
+        assert_eq!(selected_text(&mut pane, &selection), "a中\u{0301}z");
+    }
+
+    #[test]
+    fn selection_reads_scrolled_view_and_restores_live_scroll_state() {
+        let mut pane = scroll_fixture(4, 20);
+        for index in 0..10 {
+            let mut line = format!("line {index}");
+            if index < 9 {
+                line.push_str("\r\n");
+            }
+            pane.parser.process(line.as_bytes());
+        }
+        pane.scroll_up(3);
+        let offset = pane.scroll_offset;
+        let selection = Selection {
+            pane: 0,
+            anchor: SelectionCell { row: 0, col: 0 },
+            cursor: SelectionCell { row: 1, col: 5 },
+        };
+        let text = selected_text(&mut pane, &selection);
+        assert_eq!(text, "line 3\nline 4", "unexpected scrolled text: {text:?}");
+        assert_eq!(pane.scroll_offset, offset);
+        pane.apply_scroll();
+        assert_eq!(pane.screen().scrollback(), offset);
+        pane.restore_scroll();
+        assert_eq!(pane.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn production_loop_routes_normal_paste_to_the_focused_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut pane, captured) = pane_with_capture(4, 20);
+        pane.parser.process(b"\x1b[?2004h");
+        let mut panes = vec![pane];
+        let mut router = None;
+        let mut codex = vec![None];
+        let environments = vec![GuestEnvironment::new([])];
+        let now = Instant::now();
+        let mut spawned_at = vec![now];
+        let mut last_output = vec![None];
+        let mut pane_sizes = vec![small_size()];
+        let mut notice = Notices::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut events = ScriptedEvents::new(vec![
+            Event::Paste("hello".to_owned()),
+            key(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        ]);
+        let mut doorbell = SilentDoorbell::new(root.path().join("doorbell.sock"));
+        crate::app::run_loop(
+            &mut terminal,
+            &mut events,
+            &mut doorbell,
+            &mut panes,
+            &mut router,
+            &mut codex,
+            &environments,
+            &mut spawned_at,
+            &mut last_output,
+            &mut pane_sizes,
+            &[],
+            100,
+            &mut notice,
+            &[true],
+            1,
+            &crate::config::LayoutConfig::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        wait_for_captured(&captured, b"\x1b[200~hello\x1b[201~");
     }
 }
 

@@ -17,6 +17,43 @@ fn outer_paste_is_enabled_routed_and_restored() {
 }
 
 #[test]
+fn mouse_reporting_enables_drag_and_disables_it_symmetrically() {
+    assert!(
+        ENABLE_WHEEL_REPORTING
+            .windows(8)
+            .any(|w| w == b"\x1b[?1002h")
+    );
+    assert!(
+        DISABLE_WHEEL_REPORTING
+            .windows(8)
+            .any(|w| w == b"\x1b[?1002l")
+    );
+    assert!(
+        !ENABLE_WHEEL_REPORTING
+            .windows(8)
+            .any(|w| w == b"\x1b[?1003h")
+    );
+}
+
+#[test]
+fn clipboard_sequence_is_osc52_base64_of_the_exact_selection() {
+    use base64::Engine as _;
+
+    let mut out = Vec::new();
+    assert!(!copy_to_clipboard("hello\nworld", &mut out).unwrap());
+    assert_eq!(out, b"\x1b]52;c;aGVsbG8Kd29ybGQ=\x07");
+
+    let capped = "x".repeat(CLIPBOARD_LIMIT + 1);
+    let mut out = Vec::new();
+    assert!(copy_to_clipboard(&capped, &mut out).unwrap());
+    let expected = format!(
+        "\x1b]52;c;{}\x07",
+        base64::engine::general_purpose::STANDARD.encode("x".repeat(CLIPBOARD_LIMIT))
+    );
+    assert_eq!(out, expected.into_bytes());
+}
+
+#[test]
 fn doorbell_answers_say_exactly_how_far_a_native_message_got() {
     use crate::doorbell::DoorbellEnvelope;
     use native_route::NativeReply::*;
@@ -5138,7 +5175,9 @@ mod loop_behaviour {
     use crate::config::RoomSpec;
     use crate::native_route::NativeRouter;
     use crate::pane::{GuestEnvironment, Pane};
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use portable_pty::PtySize;
     use ratatui::{Terminal, backend::TestBackend};
     use std::{
@@ -5290,11 +5329,52 @@ mod loop_behaviour {
             &[false],
             1,
             &LayoutConfig::default(),
+            &mut Vec::new(),
         )
         .unwrap();
 
         // The loop returned only after running cleanup on the scripted exit.
         assert!(!panes[0].is_online(), "pane must be cleaned up on exit");
+    }
+
+    #[test]
+    fn wheel_burst_drain_stashes_drag_and_release_in_order() {
+        let drag = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 4,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        let release = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        let wheel = |row| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 4,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let mut events = ScriptedEvents::new(vec![wheel(2), wheel(2), drag, release]);
+        let mut stashed = VecDeque::new();
+
+        let drained =
+            drain_wheel_burst(MouseEventKind::ScrollUp, &mut stashed, &mut events).unwrap();
+
+        assert_eq!(drained, 2);
+        assert_eq!(stashed.len(), 1);
+        assert!(matches!(
+            stashed.pop_front(),
+            Some(Event::Mouse(mouse)) if matches!(mouse.kind, MouseEventKind::Drag(_))
+        ));
+        assert!(matches!(
+            events.read().unwrap(),
+            Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Up(_))
+        ));
     }
 }
 

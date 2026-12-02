@@ -2319,7 +2319,63 @@ impl Pane {
     pub(crate) fn screen(&self) -> &Screen {
         self.parser.screen()
     }
+}
 
+/// One cell in a pane's visible screen, zero-based from the inner viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionCell {
+    pub(crate) row: u16,
+    pub(crate) col: u16,
+}
+
+/// A drag selection anchored inside one pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub(crate) pane: usize,
+    pub(crate) anchor: SelectionCell,
+    pub(crate) cursor: SelectionCell,
+}
+
+impl Selection {
+    /// Inclusive start and end cells in reading order.
+    pub(crate) fn ordered(&self) -> (SelectionCell, SelectionCell) {
+        if (self.anchor.row, self.anchor.col) <= (self.cursor.row, self.cursor.col) {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+}
+
+struct ScrollRestore<'a>(&'a mut Pane);
+
+impl Drop for ScrollRestore<'_> {
+    fn drop(&mut self) {
+        self.0.restore_scroll();
+    }
+}
+
+/// Reads the selected cells from the displayed viewport and restores the
+/// parser to the live bottom even if the read unwinds.
+pub(crate) fn selected_text(pane: &mut Pane, selection: &Selection) -> String {
+    pane.apply_scroll();
+    let guard = ScrollRestore(pane);
+    let (start, end) = selection.ordered();
+    let (_, cols) = guard.0.screen().size();
+    let end_col = end.col.saturating_add(1).min(cols);
+    let raw = guard.0.screen().contents_between(
+        start.row,
+        start.col.min(cols.saturating_sub(1)),
+        end.row,
+        end_col,
+    );
+    raw.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl Pane {
     /// The number of visible rows in this pane's viewport, used as the Page
     /// Up / Page Down step so each press scrolls exactly one screen.
     pub(crate) fn visible_height(&self) -> usize {
