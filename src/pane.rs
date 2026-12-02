@@ -388,6 +388,13 @@ fn whisper_parts(
     }
 }
 
+fn normalise_paste_text(text: &str) -> String {
+    // A pasted end marker must not terminate the wrapper added below.
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\x1b[201~", "")
+}
+
 // `Box<dyn Child>` means "a heap-owned value implementing the Child trait".
 // The Option lets cleanup `take()` ownership exactly once.
 struct ChildGuard {
@@ -2213,6 +2220,15 @@ impl Pane {
             self.write_bytes(&bytes)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn write_paste(&mut self, text: &str) -> io::Result<()> {
+        let text = normalise_paste_text(text);
+        if self.screen().bracketed_paste() {
+            self.write_bytes(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+        } else {
+            self.write_bytes(text.as_bytes())
+        }
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {

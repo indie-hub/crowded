@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn outer_paste_is_enabled_routed_and_restored() {
+    let source = include_str!("../app.rs");
+    let production = &source[..source.find("#[cfg(test)]").unwrap()];
+    assert!(
+        production.contains("Event::Paste(text)"),
+        "paste events must be handled"
+    );
+    assert!(
+        production.contains("forward_paste(&mut panes[focused], &text)"),
+        "normal-mode paste must reach the focused pane"
+    );
+    assert!(production.contains("execute!(io::stdout(), EnableBracketedPaste)?;"));
+    assert!(production.contains("execute!(io::stdout(), DisableBracketedPaste)"));
+}
+
+#[test]
 fn doorbell_answers_say_exactly_how_far_a_native_message_got() {
     use crate::doorbell::DoorbellEnvelope;
     use native_route::NativeReply::*;

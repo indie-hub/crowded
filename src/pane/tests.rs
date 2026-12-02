@@ -6655,6 +6655,37 @@ fn wait_for_captured(captured: &Arc<Mutex<Vec<u8>>>, expected: &[u8]) {
 }
 
 #[test]
+fn outer_paste_to_a_bracketed_guest_is_one_unsubmitted_write() {
+    let (mut pane, captured) = pane_with_capture(4, 20);
+    pane.parser.process(b"\x1b[?2004h");
+    assert!(pane.screen().bracketed_paste());
+
+    pane.write_paste("one\r\ntwo\nthree").unwrap();
+
+    wait_for_captured(&captured, b"\x1b[200~one\ntwo\nthree\x1b[201~");
+}
+
+#[test]
+fn outer_paste_to_a_plain_guest_adds_no_submit() {
+    let (mut pane, captured) = pane_with_capture(4, 20);
+    assert!(!pane.screen().bracketed_paste());
+
+    pane.write_paste("one\r\ntwo\nthree").unwrap();
+
+    wait_for_captured(&captured, b"one\ntwo\nthree");
+}
+
+#[test]
+fn outer_paste_neutralises_an_embedded_end_marker() {
+    let (mut pane, captured) = pane_with_capture(4, 20);
+    pane.parser.process(b"\x1b[?2004h");
+
+    pane.write_paste("one\x1b[201~two\r\nthree").unwrap();
+
+    wait_for_captured(&captured, b"\x1b[200~onetwo\nthree\x1b[201~");
+}
+
+#[test]
 fn restart_replaces_the_pane_while_the_previous_child_is_still_alive() {
     let (mut pane, _) = pane_with_capture(4, 20);
     // FakeChild reports itself still running, so this pane is online and

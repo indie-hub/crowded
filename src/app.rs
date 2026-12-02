@@ -10,7 +10,10 @@ use std::{
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -1237,6 +1240,15 @@ pub(crate) fn forward_key(pane: &mut Pane, key: KeyEvent) -> Option<(String, Not
     })
 }
 
+pub(crate) fn forward_paste(pane: &mut Pane, text: &str) -> Option<(String, NoticeSeverity)> {
+    pane.write_paste(text).err().map(|error| {
+        (
+            format!("{} rejected paste: {error}", pane.title()),
+            NoticeSeverity::Failure,
+        )
+    })
+}
+
 fn pane_size(outer: Rect) -> PtySize {
     // The border consumes one cell on every side. `saturating_sub` stops tiny
     // terminal sizes from wrapping below zero, and the PTY itself stays >= 1×1.
@@ -1460,6 +1472,7 @@ struct TerminalGuard {
     alternate: bool,
     cursor_hidden: bool,
     mouse_captured: bool,
+    bracketed_paste: bool,
 }
 
 impl TerminalGuard {
@@ -1470,6 +1483,7 @@ impl TerminalGuard {
             alternate: false,
             cursor_hidden: false,
             mouse_captured: false,
+            bracketed_paste: false,
         };
         execute!(io::stdout(), EnterAlternateScreen)?;
         guard.alternate = true;
@@ -1481,6 +1495,8 @@ impl TerminalGuard {
         stdout.write_all(ENABLE_WHEEL_REPORTING)?;
         stdout.flush()?;
         guard.mouse_captured = true;
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        guard.bracketed_paste = true;
         Ok(guard)
     }
 }
@@ -1489,6 +1505,9 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Undo setup in reverse order. Cleanup is best-effort because Drop
         // cannot return an error, and restoring as much as possible is safest.
+        if self.bracketed_paste {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+        }
         if self.mouse_captured {
             let mut stdout = io::stdout();
             let _ = stdout.write_all(DISABLE_WHEEL_REPORTING);
@@ -4533,6 +4552,13 @@ where
                                 }
                             }
                         }
+                    }
+                }
+                Event::Paste(text) if matches!(&input_mode, InputMode::Normal) => {
+                    if panes[focused].is_online()
+                        && let Some((message, severity)) = forward_paste(&mut panes[focused], &text)
+                    {
+                        notice.push(message, severity);
                     }
                 }
                 Event::Resize(_, _) => {
